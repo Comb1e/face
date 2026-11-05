@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import numpy as np
 from .config import CONTROLS
-from .geometry import save_bundle
+from .geometry import save_bundle, single_shapes
 
 
 def write_obj(path, vertices, faces):
@@ -29,6 +29,7 @@ def read_obj(path):
 
 
 def export_shapes(rig_path, out):
+    """Control files hold linear deltas; a self-pair arc term lives in its corrective."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     with np.load(rig_path, allow_pickle=False) as rig:
@@ -67,8 +68,11 @@ def import_shapes(rig_path, folder, out):
         updated.append(file.stem)
     if not updated:
         raise ValueError("No recognized correction files")
+    full = single_shapes(
+        arrays["deltas"], arrays["correctives"], arrays["corrective_pairs"]
+    )
     lm = (
-        (arrays["neutral"][None] + arrays["deltas"])[:, arrays["lmk_triangles"]]
+        (arrays["neutral"][None] + full)[:, arrays["lmk_triangles"]]
         * arrays["lmk_bary"][None, :, :, None]
     ).sum(-2)
     metadata["landmark_rms_m"] = np.sqrt(

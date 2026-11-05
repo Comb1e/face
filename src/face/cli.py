@@ -159,12 +159,6 @@ def main(argv=None):
     p = sub.add_parser("calibrate")
     p.add_argument("--rig", required=True)
     p.add_argument("--frames", type=int)
-    p = sub.add_parser(
-        "correct-jaw", help="Smooth the three failed jaw shapes; keep original targets"
-    )
-    p.add_argument("--rig", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--settings")
     p = sub.add_parser("validate-rig")
     p.add_argument("--rig", required=True)
     p = sub.add_parser("export-shapes")
@@ -272,7 +266,8 @@ def main(argv=None):
                     "output": args.out,
                     "calibrated": False,
                     "landmark_rms_m": report["landmark_rms_m"],
-                    "jaw_baked": report["jaw_baked"],
+                    "jaw_poses": report["jaw_poses"],
+                    "corrective_max_m": report["corrective_max_m"],
                 }
             )
         elif args.command == "calibrate":
@@ -286,10 +281,6 @@ def main(argv=None):
                     "informativeness_r2": meta["informativeness_r2"],
                 }
             )
-        elif args.command == "correct-jaw":
-            from .rig_edit import correct_jaw_shapes
-
-            emit(correct_jaw_shapes(args.rig, args.out, args.settings))
         elif args.command == "validate-rig":
             from .validation import validate_rig
 

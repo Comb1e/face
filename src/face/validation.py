@@ -3,20 +3,34 @@
 from __future__ import annotations
 import numpy as np
 import torch
-from scipy.spatial import cKDTree
 from .config import CONTROLS, GAZE
-from .geometry import RigGeometry
+from .geometry import (
+    LIP_SEAM,
+    RigGeometry,
+    mirror_map,
+    mirrored_name,
+    single_shapes,
+)
 
 
 def validate_rig(path, config):
     rig = RigGeometry(path)
+    g = config["geometry"]
     with np.load(path, allow_pickle=False) as f:
         targets = torch.from_numpy(f["target_landmarks"].copy())
     controls = torch.eye(51)
+    expressive = [i for i in range(51) if i not in GAZE]
     with torch.no_grad():
         vertices = rig.blend(controls)
         errors = (rig.landmarks(vertices) - targets).square().sum(-1).mean(-1).sqrt()
         max_displacement = (vertices - rig.neutral).norm(dim=-1).amax(-1)
+        full = single_shapes(rig.deltas, rig.correctives, rig.corrective_pairs)
+        # Antagonists may be anti-parallel; near-parallel shapes are duplicates.
+        unit = full[expressive].flatten(1)
+        unit = unit / unit.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        cosine = (unit @ unit.T).fill_diagonal_(-1)
+        first, second = divmod(int(cosine.argmax()), len(expressive))
+        interaction = rig.correctives.norm(dim=-1).amax(-1)
         pca, strain = rig.features(rig.neutral[None])
         # Check raw, physical strain; normalized neutral strain need not be zero.
         neutral_strain = float(rig.raw_strain(rig.neutral[None]).abs().max())
@@ -37,23 +51,27 @@ def validate_rig(path, config):
         closed[:, 26] = 1
         closed[1, 24] = 1
         lips = rig.landmarks(rig.blend(closed))
-        clearance = lips[:, [61, 62, 63], 1] - lips[:, [67, 66, 65], 1]
+        upper, lower = map(list, zip(*LIP_SEAM))
+        clearance = lips[:, upper, 1] - lips[:, lower, 1]
         minimum_clearance = float(clearance.min())
-        mirrored = rig.neutral.numpy().copy()
-        mirrored[:, 0] *= -1
-        distance, mirror = cKDTree(rig.neutral.numpy()).query(mirrored)
+        maximum_gap = float(clearance.max())
+        mirror, distance = mirror_map(rig.neutral.numpy())
+        mirror = torch.from_numpy(mirror)
         symmetry_errors = []
         for i, name in enumerate(CONTROLS):
-            if name.endswith("Left") and name[:-4] + "Right" in CONTROLS:
-                j = CONTROLS.index(name[:-4] + "Right")
-                reflected = rig.deltas[i, mirror].clone()
+            if name.endswith("Left") and mirrored_name(name) in CONTROLS:
+                j = CONTROLS.index(mirrored_name(name))
+                reflected = full[i, mirror].clone()
                 reflected[:, 0] *= -1
                 symmetry_errors.append(
-                    float((reflected - rig.deltas[j]).norm(dim=-1).mean())
+                    float((reflected - full[j]).norm(dim=-1).mean())
                 )
-    g = config["geometry"]
     checks = {
         "landmark_targets": bool((errors <= g["landmark_tolerance_m"]).all()),
+        "distinct_controls": float(cosine.max()) <= g["duplicate_cosine"],
+        "corrective_interactions": bool(
+            (interaction >= g["corrective_floor_m"]).all()
+        ),
         "individual_displacement_bound": bool(
             (max_displacement <= g["displacement_bound_m"]).all()
         ),
@@ -61,6 +79,8 @@ def validate_rig(path, config):
         "neutral_strain": neutral_strain < 1e-6,
         "gaze_isolation": gaze_skin < 1e-7,
         "lip_landmark_clearance": minimum_clearance >= -g["lip_tolerance_m"],
+        # Clearance alone passes lips that never meet; mouthClose must seal them.
+        "lip_seal": maximum_gap <= g["lip_clearance_m"] + g["lip_tolerance_m"],
         "mirrored_controls": max(symmetry_errors, default=0)
         <= g["landmark_tolerance_m"],
         "informativeness": rig.metadata.get("informativeness_r2", 1)
@@ -74,10 +94,17 @@ def validate_rig(path, config):
             for name, error in zip(CONTROLS, errors)
             if error > g["landmark_tolerance_m"]
         },
+        "max_shape_cosine": [
+            CONTROLS[expressive[first]],
+            CONTROLS[expressive[second]],
+            float(cosine.max()),
+        ],
+        "corrective_max_m": interaction.tolist(),
         "pair_max_displacement_m": pair_bound,
         "minimum_lip_landmark_clearance_m": minimum_clearance,
+        "maximum_lip_seam_gap_m": maximum_gap,
         "mirror_mean_control_error_m": max(symmetry_errors, default=0),
-        "mirror_max_topology_distance_m": float(distance.max()),
+        "mirror_max_topology_distance_m": distance,
         "informativeness_r2": rig.metadata.get("informativeness_r2"),
         "limitations": [
             "Lip landmark clearance is a contact proxy; inspect Blender exports for surface interpenetration."

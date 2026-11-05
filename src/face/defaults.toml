@@ -70,10 +70,16 @@ ridge = 0.000001
 landmark_tolerance_m = 0.002
 displacement_bound_m = 0.08
 jaw_open_m = 0.030
+jaw_lateral_m = 0.010
 smile_m = 0.012
 brow_raise_m = 0.010
 jaw_rotation_max = 0.6
 jaw_lateral_max = 0.25
+# (upper, lower) lid travel as fractions of the neutral lid gap; + is up.
+eyelid_fractions = { eyeBlink = [-0.85, 0.15], eyeSquint = [-0.05, 0.30], eyeWide = [0.25, 0.0] }
+# Mouth-corner (outward, up, forward) travel in metres.
+mouth_dimple_m = [0.003, 0.0, -0.004]
+mouth_stretch_m = [0.010, -0.004, 0.0]
 lip_clearance_m = 0.0002
 lip_constraint_weight = 20.0
 landmark_overrides = {}
@@ -84,4 +90,11 @@ calibration_frames = 2048
 pca_components = 32
 informativeness_r2 = 0.9
 lip_tolerance_m = 0.0005
-corrective_pairs = [[24,26],[24,37],[24,31],[24,39],[24,40],[43,37],[44,37],[43,29],[44,30],[8,20],[9,21],[5,26]]
+duplicate_cosine = 0.98
+corrective_floor_m = 0.001
+# Jaw x lower-face pairs whose measured FLAME interaction is >= corrective_floor_m,
+# with L/R mirrors together. [24,24] is the jawOpen arc; [24,26] seals the lips.
+corrective_pairs = [
+  [24,24],[24,26],[24,5],[24,22],[24,31],[24,33],[24,34],[24,37],[24,39],[24,41],
+  [23,22],[25,22],[23,31],[25,31],[23,37],[25,37],[23,24],[25,24],
+]

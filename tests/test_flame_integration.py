@@ -66,11 +66,9 @@ def test_supplied_flame_rig_constraints_and_honest_fit_diagnostics(tmp_path):
     from face.validation import validate_rig
 
     report = validate_rig(path, load_config())
-    # The bounded on-manifold solve may explicitly report unreachable targets.
-    # Such a rig must continue to FAIL acceptance until corrected, never silently pass.
-    for name, passed in report["checks"].items():
-        if name != "landmark_targets":
-            assert passed, report
+    # Every check must pass, including relative targets, distinct controls,
+    # corrective floors and the lip seal; a failing rig stays a visible failure.
+    assert report["passed"], report
     from face.geometry import RigGeometry
 
     rig = RigGeometry(path)
@@ -95,10 +93,53 @@ def test_supplied_flame_rig_constraints_and_honest_fit_diagnostics(tmp_path):
     destination = tmp_path / "corrected.npz"
     updated = import_shapes(path, folder, destination)
     restored = RigGeometry(destination, require_calibrated=False)
-    assert len(updated) == 63 and not restored.metadata["calibrated"]
+    assert len(updated) == 51 + len(rig.correctives)
+    assert not restored.metadata["calibrated"]
     assert torch.allclose(rig.deltas, restored.deltas, atol=1e-8)
     vertices, faces = read_obj(folder / "jawOpen.obj")
     faces[0] = faces[0][::-1]
     write_obj(folder / "jawOpen.obj", vertices, faces)
     with pytest.raises(ValueError, match="Topology/order changed"):
         import_shapes(path, folder, destination)
+
+
+@pytest.mark.flame
+def test_jaw_controls_follow_the_actual_flame_joint_arc():
+    path = os.getenv("FACE_TEST_RIG")
+    if not path:
+        pytest.skip("No licensed FLAME rig supplied; geometry remains unverified")
+    from face.config import CONTROLS
+    from face.geometry import Flame, RigGeometry
+
+    model = Path(os.getenv("FACE_TEST_MODEL", str(Path(path).parent / "flame2023.pkl")))
+    if not model.is_file():
+        pytest.skip("Supply FACE_TEST_MODEL for the source FLAME jaw joint")
+    rig = RigGeometry(path).double()
+    flame = Flame(model, model.parent / "landmark_embedding.npy").double()
+    g = rig.metadata["config"]["geometry"]
+    eyes = torch.cat((rig.eye_left, rig.eye_right))
+    open_ = CONTROLS.index("jawOpen")
+    pose = torch.tensor(rig.metadata["jaw_poses"]["jawOpen"], dtype=torch.float64)
+    a = torch.zeros(5, 51, dtype=torch.float64)
+    a[:, open_] = torch.tensor([0, 0.25, 0.5, 0.75, 1], dtype=torch.float64)
+    with torch.no_grad():
+        blended = rig.blend(a)
+        chin = rig.landmarks(blended)[:, 8, 1] - rig.landmarks(rig.neutral)[8, 1]
+        exact = flame(torch.zeros(3, 100).double(), pose[None] * a[[0, 2, 4], open_, None])
+    exact[:, eyes] = rig.neutral[eyes]
+    # Full travel, and exactness at the arc's 0, 1/2 and 1 interpolation points.
+    assert float(-chin[-1]) == pytest.approx(g["jaw_open_m"], abs=1e-6)
+    assert torch.allclose(blended[[0, 2, 4]], exact, atol=1e-6)
+    # The chin moves monotonically down; no cusp between the exact points.
+    assert (chin.diff() < 0).all()
+    # Counterexample: the linear chord alone misses the half-open pose.
+    chord = rig.neutral + 0.5 * rig.deltas[open_]
+    assert float((chord - exact[1]).norm(dim=-1).max()) > 1e-3
+    lateral = torch.zeros(2, 51, dtype=torch.float64)
+    lateral[0, CONTROLS.index("jawLeft")] = 1
+    lateral[1, CONTROLS.index("jawRight")] = 1
+    with torch.no_grad():
+        shift = rig.landmarks(rig.blend(lateral))[:, 8, 0] - rig.landmarks(rig.neutral)[8, 0]
+    assert shift.tolist() == pytest.approx(
+        [g["jaw_lateral_m"], -g["jaw_lateral_m"]], abs=1e-4
+    )
