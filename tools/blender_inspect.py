@@ -46,7 +46,9 @@ def verify(obj, rig, metadata):
     if not np.array_equal(faces, rig["faces"]):
         raise ValueError("Blender triangle topology/order differs from the rig")
     expected_names = (
-        ["Basis"] + metadata["controls"] + [f"corrective_{i:02}" for i in range(12)]
+        ["Basis"]
+        + metadata["controls"]
+        + [f"corrective_{i:02}" for i in range(len(rig["corrective_pairs"]))]
     )
     if list(obj.data.shape_keys.key_blocks.keys()) != expected_names:
         raise ValueError("Blender shape-key names/order differ from the rig")
@@ -98,11 +100,18 @@ def render_previews(obj, rig, metadata, out):
     center = Vector((rig["neutral"].min(0) + rig["neutral"].max(0)) / 2)
     cases = {
         "neutral": {},
+        "jawOpen_025": {"jawOpen": 0.25},
+        "jawOpen_050": {"jawOpen": 0.5},
         "jawOpen": {"jawOpen": 1.0},
         "jawLeft": {"jawLeft": 1.0},
         "jawRight": {"jawRight": 1.0},
         "mouthClose": {"mouthClose": 1.0},
         "jawOpen_mouthClose": {"jawOpen": 1.0, "mouthClose": 1.0},
+        "eyeBlink": {"eyeBlinkLeft": 1.0, "eyeBlinkRight": 1.0},
+        "eyeSquint": {"eyeSquintLeft": 1.0, "eyeSquintRight": 1.0},
+        "eyeWide": {"eyeWideLeft": 1.0, "eyeWideRight": 1.0},
+        "mouthDimple": {"mouthDimpleLeft": 1.0, "mouthDimpleRight": 1.0},
+        "mouthStretch": {"mouthStretchLeft": 1.0, "mouthStretchRight": 1.0},
     }
     paths = []
     for view, direction in {"front": (0, 0, 1), "side": (1, 0, 0)}.items():

@@ -66,7 +66,8 @@ with np.load(args.rig, allow_pickle=False) as rig:
         "set its corrective weight to the product of the two control values. "
         "Gaze keys are intentionally zero: gaze is a separate runtime joint. "
         "Preserve topology and vertex order when correcting shapes. "
-        "The original rig has jaw fit failures; see NEXT_STEPS.md.\n"
+        "A self-pair corrective (for example jawOpen x jawOpen) holds the arc "
+        "term, so the jawOpen key alone is not the full open pose.\n"
     )
     center = (neutral.min(0) + neutral.max(0)) / 2
     # Shape inspection is intentionally in Solid shading. No preview cameras are created.

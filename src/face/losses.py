@@ -16,6 +16,7 @@ def masked_mean(value, mask):
 def sensing_losses(pred, labels, next_target, next_valid, config, positive_weight=None):
     logits = pred.state_logits.float()
     targets = {k: v.to(logits.device) for k, v in labels.items()}
+    # Per-field [..., 25] mask: history-dependent labels are unknown after resets.
     valid = targets["state_valid"]
     state = targets["state"]
     flat = logits.reshape(-1, 25)
@@ -24,10 +25,10 @@ def sensing_losses(pred, labels, next_target, next_valid, config, positive_weigh
         state[..., :4].argmax(-1).reshape(-1),
         label_smoothing=0.05,
         reduction="none",
-    ).reshape(valid.shape)
+    ).reshape(valid.shape[:-1])
     emotion = F.cross_entropy(
         flat[:, 4:12], state[..., 4:12].argmax(-1).reshape(-1), reduction="none"
-    ).reshape(valid.shape)
+    ).reshape(valid.shape[:-1])
     if positive_weight is None:
         positive_weight = torch.ones(12, device=logits.device)
     active = F.binary_cross_entropy_with_logits(
@@ -38,10 +39,10 @@ def sensing_losses(pred, labels, next_target, next_valid, config, positive_weigh
     )
     asym = (logits[..., 24].sigmoid() - state[..., 24]).square()
     losses = {
-        "stage": masked_mean(stage, valid),
-        "emotion": masked_mean(emotion, valid),
-        "active": masked_mean(active, valid),
-        "asymmetry": 0.5 * masked_mean(asym, valid),
+        "stage": masked_mean(stage, valid[..., 0]),
+        "emotion": masked_mean(emotion, valid[..., 4]),
+        "active": masked_mean(active, valid[..., 12:24]),
+        "asymmetry": 0.5 * masked_mean(asym, valid[..., 24]),
     }
     forecast = pred.forecast.float()
     target = targets["forecast"]

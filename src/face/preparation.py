@@ -20,8 +20,70 @@ import zipfile
 import numpy as np
 import torch
 
-from .config import CONTROLS, file_fingerprint, fingerprint, load_config
+from .config import ANTAGONISTS, CONTROLS, EXPRESSION, GAZE
+from .config import file_fingerprint, fingerprint, load_config
 from .data import EpisodeDataset
+
+# Source jaw pitch bins (rad); 0.142 is where the v1 rig's jawOpen = 1 stopped.
+JAW_PITCH_BINS = (0.0, 0.071, 0.142, 0.25, 0.4)
+
+
+class RetargetDiagnostics:
+    """Semantic summaries of one source family's retargeted controls."""
+
+    def __init__(self):
+        self.neutral_enter = load_config()["labels"]["neutral_enter"]
+        self.frames = self.valid = self.below_neutral = 0
+        self.control_sum = np.zeros(51)
+        self.at_upper = np.zeros(51)
+        self.coactive = np.zeros(len(ANTAGONISTS))
+        self.pitch_total = np.zeros(len(JAW_PITCH_BINS) + 1)
+        self.pitch_valid = np.zeros(len(JAW_PITCH_BINS) + 1)
+        self.baselines = []
+
+    def add(self, controls, good, source_valid, jaw_pitch, baseline):
+        bins = np.digitize(jaw_pitch, JAW_PITCH_BINS)
+        np.add.at(self.pitch_total, bins[source_valid], 1)
+        np.add.at(self.pitch_valid, bins[good], 1)
+        self.frames += int(source_valid.sum())
+        self.valid += int(good.sum())
+        a = controls[good]
+        intensity = np.linalg.norm(a[:, list(EXPRESSION)], axis=1)
+        self.below_neutral += int((intensity < self.neutral_enter).sum())
+        self.control_sum += a.sum(0)
+        self.at_upper += (a >= 1 - 1e-4).sum(0)
+        for k, (i, j) in enumerate(ANTAGONISTS):
+            self.coactive[k] += ((a[:, i] > 0.3) & (a[:, j] > 0.3)).sum()
+        self.baselines.append(float(np.linalg.norm(baseline)))
+
+    def report(self):
+        valid = max(self.valid, 1)
+        active = [i for i in range(51) if i not in GAZE]
+        edges = ["<0"] + [f">={x:g}" for x in JAW_PITCH_BINS]
+        return {
+            "source_valid_frames": self.frames,
+            "retained_frames": self.valid,
+            "retention": self.valid / max(self.frames, 1),
+            "retention_by_source_jaw_pitch": {
+                edge: {
+                    "frames": int(total),
+                    "retention": float(kept / total) if total else None,
+                }
+                for edge, total, kept in zip(edges, self.pitch_total, self.pitch_valid)
+            },
+            "below_neutral_enter_fraction": self.below_neutral / valid,
+            "mean_control": {CONTROLS[i]: self.control_sum[i] / valid for i in active},
+            "at_upper_bound_fraction": {
+                CONTROLS[i]: self.at_upper[i] / valid for i in active
+            },
+            "antagonist_coactivation_fraction": {
+                f"{CONTROLS[i]}+{CONTROLS[j]}": self.coactive[k] / valid
+                for k, (i, j) in enumerate(ANTAGONISTS)
+            },
+            "baseline_norm_percentiles_5_50_95": np.percentile(
+                self.baselines or [0], [5, 50, 95]
+            ).tolist(),
+        }
 
 
 def settings_from_file(path=None):
@@ -42,8 +104,13 @@ def settings_from_file(path=None):
         and settings["unassigned_train_fraction"] + settings["validation_fraction"] < 1
         and settings["mmhead_hz"] > 0
         and settings["ridge"] > 0
-        and settings["linear_iterations"] >= 1
-        and settings["nonlinear_iterations"] >= 0
+        and settings["sparsity"] >= 0
+        and settings["solver_iterations"] >= 1
+        and settings["solver_tolerance"] > 0
+        and 0 < settings["baseline_quantile"] <= 1
+        and settings["baseline_min_frames"] >= 1
+        and settings["relative_floor_m"] > 0
+        and 0 < settings["relative_surface_tolerance"] <= 1
         and settings["vertices_per_patch"] >= 1
         and settings["batch_frames"] >= 1
         and settings["geometry_batch_frames"] >= 1
@@ -374,6 +441,62 @@ def mmhead_groups(identifier):
     }
 
 
+def baseline_group(identifier):
+    """Neutral-baseline group: known participant, else the source video."""
+    groups = mmhead_groups(identifier)
+    return groups.get("participant_id") or groups["source_motion_id"]
+
+
+def is_neutral_clip(identifier):
+    """Clips the source labels as neutral, calm or relaxed-neutral."""
+    low = identifier.casefold()
+    return (
+        (low.startswith("mead_") and "_neutral_" in low)
+        or (low.startswith("ravdess_") and ("_neutral_" in low or "_calm_" in low))
+        or (low.startswith("multiface_") and "--e003_neutral" in low)
+    )
+
+
+def subject_baselines(clips, settings):
+    """Per-group neutral source parameters, from the group's calmest frames.
+
+    ``clips`` maps identifier -> [T,53] source parameters (expression50 + jaw3)
+    including clips later rejected by quality gates. Each group pools its
+    neutral-labelled clips, or all clips when none exist. The baseline is the
+    per-parameter median over the ``baseline_quantile`` lowest-activity frames,
+    ranked by distance from the pooled median. Groups with fewer than
+    ``baseline_min_frames`` pooled frames keep a zero baseline and are flagged.
+    """
+    pools = defaultdict(lambda: {"neutral": [], "all": []})
+    for identifier, params in clips.items():
+        pool = pools[baseline_group(identifier)]
+        pool["all"].append(params)
+        if is_neutral_clip(identifier):
+            pool["neutral"].append(params)
+    result = {}
+    for group, pool in pools.items():
+        source = "neutral_clips" if pool["neutral"] else "all_clips"
+        frames = np.concatenate(pool["neutral"] or pool["all"]).astype(np.float64)
+        if len(frames) < settings["baseline_min_frames"]:
+            result[group] = {
+                "baseline": np.zeros(frames.shape[1], np.float32),
+                "method": "zero_too_few_frames",
+                "frames": len(frames),
+            }
+            continue
+        center = np.median(frames, 0)
+        scale = frames.std(0) + 1e-6
+        activity = np.linalg.norm((frames - center) / scale, axis=1)
+        count = max(1, int(np.ceil(settings["baseline_quantile"] * len(frames))))
+        calm = frames[np.argsort(activity, kind="stable")[:count]]
+        result[group] = {
+            "baseline": np.median(calm, 0).astype(np.float32),
+            "method": f"median_of_calmest_{settings['baseline_quantile']:g}_{source}",
+            "frames": len(frames),
+        }
+    return result
+
+
 def prepare_mmhead(
     root, out, settings, progress, model, rig, landmarks, device, limit=None
 ):
@@ -391,7 +514,7 @@ def prepare_mmhead(
         )
     if not rig or not landmarks:
         raise ValueError("MMHead retargeting requires --rig and --landmarks")
-    from .retarget import FlameRetargeter
+    from .retarget import FlameRetargeter, quality_gate
 
     retarget = FlameRetargeter(model, landmarks, rig, settings, device)
     source_splits = {}
@@ -414,24 +537,38 @@ def prepare_mmhead(
     pending_frames = 0
     error_hist = np.zeros(101, dtype=np.int64)
     landmark_errors, surface_errors = [], []
+    diagnostics = defaultdict(RetargetDiagnostics)
     motion_path = folder / "facial_motion.zip"
     text_path = folder / "text_annotation.zip"
+
+    def load_motion(motions, member):
+        raw = motions.read(member)
+        source = MotionUnpickler(io.BytesIO(raw)).load()
+        exp = np.asarray(source["expcodes"], dtype=np.float32)
+        pose = np.asarray(source["posecodes"], dtype=np.float32)
+        if exp.ndim != 2 or exp.shape[1] != 50 or pose.shape != (len(exp), 6):
+            raise ValueError("Expected expression[T,50], pose[T,6]")
+        return raw, np.concatenate((exp, pose[:, 3:]), -1)
 
     def flush():
         nonlocal pending_frames
         if not pending:
             return
-        parameters = np.concatenate([p[1] for p in pending])
-        controls, lm_error, surface_error = retarget.fit(parameters)
+        parameters = np.concatenate([p[1] - p[4] for p in pending])
+        controls, lm_error, surface_error, displacement = retarget.fit(parameters)
         start = 0
-        for row, params, time, source_valid in pending:
+        for row, params, time, source_valid, baseline in pending:
             end = start + len(params)
-            good = (
-                source_valid
-                & (lm_error[start:end] <= settings["landmark_tolerance_m"])
-                & (surface_error[start:end] <= settings["surface_tolerance_m"])
+            good = source_valid & quality_gate(
+                lm_error[start:end],
+                surface_error[start:end],
+                displacement[start:end],
+                settings,
             )
             realized = controls[start:end]
+            diagnostics[row["id"].removeprefix("mmhead-").split("_")[0]].add(
+                realized, good, source_valid, params[:, 50], baseline
+            )
             arrays = {
                 "time": time,
                 "realized": realized,
@@ -440,6 +577,7 @@ def prepare_mmhead(
                 "display_valid": good.copy(),
                 "retarget_landmark_rms_m": lm_error[start:end],
                 "retarget_surface_rms_m": surface_error[start:end],
+                "source_displacement_rms_m": displacement[start:end],
             }
             row["retarget_quality"] = {
                 "landmark_rms_mean_m": float(lm_error[start:end].mean()),
@@ -454,7 +592,7 @@ def prepare_mmhead(
                 rejected.append(
                     {
                         **row,
-                        "reason": "No valid transitions after 2 mm landmark/surface retargeting gates; arrays retained for inspection",
+                        "reason": "No valid transitions after absolute and relative retargeting gates; arrays retained for inspection",
                     }
                 )
             error_hist[min(100, round(100 * float(good.mean())))] += 1
@@ -468,19 +606,26 @@ def prepare_mmhead(
         names = sorted(n for n in motions.namelist() if n.endswith(".pkl"))
         if limit:
             names = names[:limit]
+        # Pre-pass over source parameters only, including clips later gated out.
+        sources = {}
+        for index, member in enumerate(names):
+            try:
+                sources[Path(member).stem] = load_motion(motions, member)[1]
+            except (ValueError, KeyError, OSError, pickle.UnpicklingError):
+                pass  # Reported with its reason by the main pass.
+            if (index + 1) % 2000 == 0:
+                progress(f"MMHead baselines: {index + 1}/{len(names)} clips read")
+        baselines = subject_baselines(sources, settings)
+        del sources
         for index, member in enumerate(names):
             identifier = Path(member).stem
             try:
-                raw = motions.read(member)
-                source = MotionUnpickler(io.BytesIO(raw)).load()
-                exp = np.asarray(source["expcodes"], dtype=np.float32)
-                pose = np.asarray(source["posecodes"], dtype=np.float32)
-                if exp.ndim != 2 or exp.shape[1] != 50 or pose.shape != (len(exp), 6):
-                    raise ValueError("Expected expression[T,50], pose[T,6]")
-                params = np.concatenate((exp, pose[:, 3:]), -1)
+                raw, source_params = load_motion(motions, member)
+                exp = source_params[:, :50]
+                subject = baselines[baseline_group(identifier)]
                 time, params, valid = resample(
                     np.arange(len(exp)) / settings["mmhead_hz"],
-                    params,
+                    source_params,
                     settings,
                     nominal_hz=settings["mmhead_hz"],
                 )
@@ -523,13 +668,19 @@ def prepare_mmhead(
                     "source_annotations": annotations,
                     "text": [{"time": 0.0, "text": caption}] if caption else [],
                     "self_reports": [],
-                    "realized_provenance": "Bounded source-neutral displacement fit from FLAME 2020 onto the FLAME 2023 rig, including pair correctives",
+                    "realized_provenance": "Sparse bounded fit of FLAME 2020 displacement from the subject's neutral baseline onto the FLAME 2023 rig, including pair correctives",
+                    "baseline_provenance": {
+                        "group": baseline_group(identifier),
+                        "method": subject["method"],
+                        "pooled_frames": subject["frames"],
+                        "parameters": subject["baseline"].tolist(),
+                    },
                     "display_provenance": "Retargeted trajectory used as an imitation reference; not actuator commands",
                     "gaze_provenance": "Canonical neutral gaze assumed; source has no gaze joint parameters",
                     "retarget_rig_sha256": retarget.rig.rig_hash,
                     "identity_provenance": "Source identity/camera/global rotation removed; beta=0, fixed head and neck",
                 }
-                pending.append((row, params, time, valid))
+                pending.append((row, params, time, valid, subject["baseline"]))
                 pending_frames += len(params)
             except (ValueError, KeyError, OSError, pickle.UnpicklingError) as error:
                 rejected.append(
@@ -558,6 +709,10 @@ def prepare_mmhead(
                 for p in (motion_path, text_path)
             },
             "valid_fraction_histogram_percent": error_hist.tolist(),
+            "semantic_diagnostics": {
+                family: value.report() for family, value in diagnostics.items()
+            },
+            "baseline_groups": dict(Counter(b["method"] for b in baselines.values())),
             "mean_clip_landmark_rms_m": float(np.mean(landmark_errors))
             if landmark_errors
             else None,
@@ -571,6 +726,7 @@ def prepare_mmhead(
                 "Official random clip splits are replaced by grouped splits; this is not the official benchmark protocol.",
                 "Full-clip text descriptions are input instructions, not timestamped self-report supervision.",
                 "Retarget quality masks do not repair or certify rig anatomy; inspect the destination rig separately.",
+                "Subject neutrals are estimated from source frames; a per-video CelebV baseline can absorb an expression held throughout that video.",
                 "Finite-iteration inverse fits are approximate local solutions; failing a quality gate is not proof of unreachability.",
             ],
         },

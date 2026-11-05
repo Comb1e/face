@@ -1,7 +1,8 @@
 """Bounded inverse rig fitting, including its actual pairwise correctives.
 
 Fits a canonical source FLAME model at beta=0, with global/neck pose fixed.
-Source-neutral displacements transfer over the verified identical topology.
+Each subject's neutral baseline is removed before fitting; displacements then
+transfer over the verified identical topology.
 No learned weights, actuator commands, or measured gaze are inferred.
 """
 
@@ -18,57 +19,97 @@ def coefficients(a, pairs):
     return torch.cat((a, a[:, pairs[:, 0]] * a[:, pairs[:, 1]]), -1)
 
 
-def bounded_fit(gram, rhs, pairs, *, ridge, linear_iterations, nonlinear_iterations):
-    """Solve in the small exact polynomial basis; retain the best bounded iterate."""
+def fit_objective(a, gram, rhs, pairs, *, ridge, sparsity):
+    """||c(a) D - y||² - ||y||² + ridge ||a||² + 2 sparsity Σa, per row."""
+    c = coefficients(a, pairs)
+    return (
+        (c * (c @ gram - 2 * rhs)).sum(-1)
+        + ridge * a.square().sum(-1)
+        + 2 * sparsity * a.sum(-1)
+    )
+
+
+def bounded_fit(gram, rhs, pairs, *, ridge, sparsity, iterations, tolerance):
+    """Two-metric projected Newton (Bertsekas 1982) on the box [0, 1].
+
+    Minimizes ||c(a) D - y||² + ridge ||a||² + 2 sparsity Σa in the compressed
+    Gram form, where c(a) appends the pair products. The L1 term is linear on
+    a >= 0 and discourages antagonist co-activation (cf. Racković et al.).
+    Each step solves the Gauss-Newton system on the free set; variables
+    binding at a bound take a scaled gradient step. An Armijo search on the
+    projected arc keeps descent, and iteration stops when the scaled
+    projected-gradient norm is below ``tolerance``. Solved in float64;
+    returns the input dtype.
+    """
+    dtype = gram.dtype
+    gram, rhs = gram.double(), rhs.double()
     n = gram.shape[0] - len(pairs)
     eye = torch.eye(n, device=gram.device, dtype=gram.dtype)
-    h = gram[:n, :n] + ridge * eye
-    step = torch.linalg.eigvalsh(h)[-1].clamp_min(1e-12).reciprocal()
-    a = torch.linalg.solve(h, rhs[:, :n].T).T.clamp(0, 1)
-    y = a.clone()
-    momentum = 1.0
-    for _ in range(linear_iterations):
-        updated = (y - step * (y @ h - rhs[:, :n])).clamp(0, 1)
-        next_momentum = (1 + (1 + 4 * momentum**2) ** 0.5) / 2
-        y = updated + ((momentum - 1) / next_momentum) * (updated - a)
-        a, momentum = updated, next_momentum
+    rows = torch.arange(len(pairs), device=gram.device)
+
+    def box(x):
+        return x.clamp(0, 1)
 
     def objective(x):
-        c = coefficients(x, pairs)
-        return (c * (c @ gram - 2 * rhs)).sum(-1) + ridge * x.square().sum(-1)
+        return fit_objective(x, gram, rhs, pairs, ridge=ridge, sparsity=sparsity)
 
-    best = objective(a)
-    # Projected Gauss-Newton with bounded line search and a descent fallback.
-    # The compressed Gram preserves the exact vertex/landmark objective.
-    identity = eye.expand(len(a), -1, -1)
-    rows = torch.arange(len(pairs), device=a.device)
-    for _ in range(nonlinear_iterations):
-        c = coefficients(a, pairs)
-        derivative = a.new_zeros(len(a), len(pairs), n)
-        derivative[:, rows, pairs[:, 0]] = a[:, pairs[:, 1]]
-        derivative[:, rows, pairs[:, 1]] += a[:, pairs[:, 0]]
-        jacobian = torch.cat((identity, derivative), 1)
-        jt = jacobian.transpose(1, 2)
-        gradient = (jt @ (c @ gram - rhs).unsqueeze(-1)).squeeze(-1) + ridge * a
-        curvature = jt @ (gram @ jacobian) + ridge * identity
-        # Keep the FP32 batched solve positive definite even for redundant shapes.
-        damping = curvature.diagonal(dim1=-2, dim2=-1).mean(-1) * 1e-5 + 1e-10
-        direction = torch.linalg.solve(
-            curvature + damping[:, None, None] * identity, gradient.unsqueeze(-1)
+    def jacobian(x):
+        derivative = x.new_zeros(len(x), len(pairs), n)
+        derivative[:, rows, pairs[:, 0]] = x[:, pairs[:, 1]]
+        derivative[:, rows, pairs[:, 1]] += x[:, pairs[:, 0]]
+        return torch.cat((eye.expand(len(x), -1, -1), derivative), 1)
+
+    # The convex linear problem's clamped solution is a good start.
+    a = torch.linalg.solve(gram[:n, :n] + ridge * eye, (rhs[:, :n] - sparsity).T)
+    a = box(a.T)
+    value = objective(a)
+    active = torch.ones(len(a), dtype=torch.bool, device=a.device)
+    for _ in range(iterations):
+        j = jacobian(a)
+        jt = j.transpose(1, 2)
+        residual = coefficients(a, pairs) @ gram - rhs
+        g = (jt @ residual.unsqueeze(-1)).squeeze(-1) + ridge * a + sparsity
+        h = jt @ (gram @ j) + ridge * eye
+        diagonal = h.diagonal(dim1=-2, dim2=-1).clamp_min(1e-30)
+        # Diagonally scaled projected gradient: a unit-free change in controls.
+        stationarity = (a - box(a - g / diagonal)).norm(dim=-1)
+        active &= stationarity > tolerance
+        if not active.any():
+            break
+        # Binding set: near a bound with the gradient pushing outward. The
+        # epsilon band shrinks with stationarity so the free set cannot zigzag.
+        epsilon = stationarity.clamp_max(1e-3)[:, None]
+        binding = ((a <= epsilon) & (g > 0)) | ((a >= 1 - epsilon) & (g < 0))
+        free = ~binding
+        mask = free[:, :, None] & free[:, None, :]
+        reduced = torch.where(mask, h, eye * diagonal[:, :, None])
+        reduced = reduced + eye * (1e-12 * diagonal.mean(-1)[:, None, None])
+        newton = torch.linalg.solve(
+            reduced, torch.where(free, g, 0).unsqueeze(-1)
         ).squeeze(-1)
-        candidate = a
-        for scale in (1.0, 0.5, 0.25, 0.125):
-            trial = (a - scale * direction).clamp(0, 1)
-            value = objective(trial)
-            improve = value < best
-            candidate = torch.where(improve[:, None], trial, candidate)
-            best = torch.minimum(best, value)
-        trial = (a - step * gradient / 4).clamp(0, 1)
-        value = objective(trial)
-        candidate = torch.where((value < best)[:, None], trial, candidate)
-        best = torch.minimum(best, value)
-        a = candidate
-    return a
+        # Binding variables move along the scaled gradient, toward their bound.
+        direction = torch.where(free, newton, g / diagonal)
+        free_slope = torch.where(free, g * direction, 0).sum(-1)
+        step = torch.ones_like(value)
+        accepted = torch.zeros_like(active)
+        for _ in range(30):
+            trial = box(a - step[:, None] * direction)
+            trial_value = objective(trial)
+            # Armijo rule on the projected arc (Bertsekas 1982): non-negative,
+            # since the reduced Newton system is positive definite.
+            decrease = step * free_slope + torch.where(
+                binding, g * (a - trial), 0
+            ).sum(-1)
+            ok = active & ~accepted & (trial_value <= value - 1e-4 * decrease)
+            a = torch.where(ok[:, None], trial, a)
+            value = torch.where(ok, trial_value, value)
+            accepted |= ok
+            if (accepted | ~active).all():
+                break
+            step = torch.where(accepted, step, step / 2)
+        # No decrease is possible within float64 precision: converged.
+        active &= accepted
+    return a.to(dtype)
 
 
 class FlameRetargeter:
@@ -86,7 +127,7 @@ class FlameRetargeter:
         self.pairs = torch.tensor(
             [[inverse[int(a)], inverse[int(b)]] for a, b in self.rig.corrective_pairs],
             device=device,
-        )
+        ).reshape(-1, 2)
         sampled = []
         for patch in range(16):
             ids = torch.nonzero(self.rig.patch_ids == patch).flatten()
@@ -117,15 +158,24 @@ class FlameRetargeter:
         self.surface_gram = self.surface_dictionary @ self.surface_dictionary.T
 
     @torch.inference_mode()
+    def deformation(self, parameters):
+        """Source displacement of [T,53] expression50 + jaw3 parameters."""
+        p = torch.as_tensor(parameters, device=self.device)
+        expression = p.new_zeros(len(p), 100)
+        expression[:, :50] = p[:, :50]
+        return self.source(expression, jaw=p[:, 50:]) - self.source.neutral
+
+    @torch.inference_mode()
     def fit(self, parameters):
-        """parameters [T,53]: source expression50 + jaw axis-angle3, at 60 Hz."""
+        """parameters [T,53] at 60 Hz, already relative to the subject's neutral.
+
+        Returns controls [T,51], landmark and surface residual RMS, and the
+        source displacement RMS over the same skin vertices, in metres.
+        """
         rhs, lm_rhs, surface_rhs, lm_norm, surface_norm = [], [], [], [], []
         step = self.settings["geometry_batch_frames"]
         for start in range(0, len(parameters), step):
-            p = torch.as_tensor(parameters[start : start + step], device=self.device)
-            expression = p.new_zeros(len(p), 100)
-            expression[:, :50] = p[:, :50]
-            deformation = self.source(expression, jaw=p[:, 50:]) - self.source.neutral
+            deformation = self.deformation(parameters[start : start + step])
             lm = self.source.landmarks(deformation).flatten(1) / 68**0.5
             surface = deformation[:, self.face].flatten(1) / len(self.face) ** 0.5
             sample = deformation[:, self.sampled].flatten(1) / len(self.sampled) ** 0.5
@@ -135,14 +185,14 @@ class FlameRetargeter:
             surface_rhs.append(surface @ self.surface_dictionary.T)
             lm_norm.append(lm.square().sum(-1))
             surface_norm.append(surface.square().sum(-1))
-        rhs = torch.cat(rhs)
         a = bounded_fit(
             self.gram,
-            rhs,
+            torch.cat(rhs),
             self.pairs,
             ridge=self.settings["ridge"],
-            linear_iterations=self.settings["linear_iterations"],
-            nonlinear_iterations=self.settings["nonlinear_iterations"],
+            sparsity=self.settings["sparsity"],
+            iterations=self.settings["solver_iterations"],
+            tolerance=self.settings["solver_tolerance"],
         )
         c = coefficients(a, self.pairs)
 
@@ -156,12 +206,28 @@ class FlameRetargeter:
                 .sqrt()
             )
 
-        lm_error = rms(self.lm_gram, lm_rhs, lm_norm)
-        surface_error = rms(self.surface_gram, surface_rhs, surface_norm)
+        surface_norm = torch.cat(surface_norm)
         result = a.new_zeros(len(a), 51)
         result[:, self.active] = a
         return (
             result.cpu().numpy().astype(np.float32),
-            lm_error.cpu().numpy(),
-            surface_error.cpu().numpy(),
+            rms(self.lm_gram, lm_rhs, lm_norm).cpu().numpy(),
+            rms(self.surface_gram, surface_rhs, [surface_norm]).cpu().numpy(),
+            surface_norm.sqrt().cpu().numpy(),
         )
+
+
+def quality_gate(landmark_error, surface_error, displacement, settings):
+    """Absolute 2 mm-style ceilings, plus a relative surface gate on moving frames.
+
+    A frame moving at least ``relative_floor_m`` must also explain the motion:
+    its surface residual may be at most ``relative_surface_tolerance`` of the
+    source displacement, so an all-zero fit cannot pass a moving face.
+    """
+    moving = displacement >= settings["relative_floor_m"]
+    explained = surface_error <= settings["relative_surface_tolerance"] * displacement
+    return (
+        (landmark_error <= settings["landmark_tolerance_m"])
+        & (surface_error <= settings["surface_tolerance_m"])
+        & (~moving | explained)
+    )

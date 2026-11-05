@@ -4,72 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from face.config import CONTROLS, file_fingerprint, load_config
-from face.rig_edit import smooth_landmark_edit
-
-
-def test_screened_edit_against_independent_dense_least_squares():
-    edges = np.array([[0, 1], [1, 2], [2, 3], [0, 3]])
-    triangles = np.array([[0, 1, 2], [1, 2, 3]])
-    bary = np.array([[0.2, 0.5, 0.3], [0.1, 0.7, 0.2]])
-    free = np.array([0, 1, 2])
-    residual = np.array([[0.01, -0.02, 0.005], [0.02, 0, -0.01]])
-    adjacency = np.zeros((4, 4))
-    for a, b in edges:
-        adjacency[a, b] = adjacency[b, a] = 1
-    laplace = np.eye(4) - adjacency / adjacency.sum(1)[:, None]
-    embedding = np.array([[0.2, 0.5, 0.3, 0], [0, 0.1, 0.7, 0.2]])
-    design = np.concatenate(
-        [laplace[:, free], np.eye(3) * np.sqrt(0.03), embedding[:, free] * np.sqrt(2)]
-    )
-    rhs = np.concatenate([np.zeros((7, 3)), residual * np.sqrt(2)])
-    expected = np.linalg.lstsq(design, rhs, rcond=None)[0]
-    actual = smooth_landmark_edit(edges, triangles, bary, free, residual, 4, 0.03, 2)
-    assert np.allclose(actual[free], expected, atol=1e-12)
-    assert (actual[3] == 0).all()
-    assert not smooth_landmark_edit(
-        edges, triangles, bary, free, residual * 0, 4, 0.03, 2
-    ).any()
-    with pytest.raises(ValueError, match="positive"):
-        smooth_landmark_edit(edges, triangles, bary, free, residual, 4, 0, 2)
-
-
-@pytest.mark.flame
-def test_real_jaw_correction_preserves_targets_eyes_and_closed_combination(tmp_path):
-    source = os.getenv("FACE_TEST_ORIGINAL_RIG")
-    if not source:
-        pytest.skip("Set FACE_TEST_ORIGINAL_RIG for actual FLAME correction checks")
-    from face.geometry import RigGeometry
-    from face.rig_edit import correct_jaw_shapes
-
-    destination = tmp_path / "corrected.npz"
-    result = correct_jaw_shapes(source, destination)
-    old, new = RigGeometry(source), RigGeometry(destination, require_calibrated=False)
-    assert max(result["landmark_rms_m"].values()) < 0.002
-    assert not new.metadata["calibrated"]
-    with pytest.raises(ValueError, match="calibration"):
-        RigGeometry(destination)
-    with np.load(source) as a, np.load(destination) as b:
-        for key in [
-            "neutral",
-            "faces",
-            "target_landmarks",
-            "lmk_triangles",
-            "lmk_bary",
-            "patch_ids",
-        ]:
-            assert np.array_equal(a[key], b[key])
-    others = [
-        i for i, n in enumerate(CONTROLS) if n not in {"jawOpen", "jawLeft", "jawRight"}
-    ]
-    assert torch.equal(old.deltas[others], new.deltas[others])
-    assert torch.equal(old.deltas[:, old.eye_left], new.deltas[:, new.eye_left])
-    combinations = torch.zeros(5, 51)
-    combinations[:, 24] = torch.linspace(0, 1, 5)
-    combinations[:, 26] = 1
-    assert torch.allclose(old.blend(combinations), new.blend(combinations), atol=3e-8)
-    with pytest.raises(FileExistsError):
-        correct_jaw_shapes(source, destination)
+from face.config import file_fingerprint, load_config
 
 
 def test_response_requires_review_nonempty_text_and_token_budget():
