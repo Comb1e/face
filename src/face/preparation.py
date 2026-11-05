@@ -570,7 +570,7 @@ def prepare_mmhead(
                 "Source videos and known MEAD/Multiface/RAVDESS actors stay together; identity across different celebrity videos is unverified.",
                 "Official random clip splits are replaced by grouped splits; this is not the official benchmark protocol.",
                 "Full-clip text descriptions are input instructions, not timestamped self-report supervision.",
-                "The destination rig's three jaw fitting failures remain; retarget quality masks do not repair the rig.",
+                "Retarget quality masks do not repair or certify rig anatomy; inspect the destination rig separately.",
                 "Finite-iteration inverse fits are approximate local solutions; failing a quality gate is not proof of unreachability.",
             ],
         },

@@ -120,6 +120,10 @@ class QwenBridge(nn.Module):
 
     def _layers(self, hidden, start, end, positions, valid=None):
         hidden = hidden.to(self.decoder.embed_tokens.weight.dtype)
+        if hidden.shape[1] == 0:
+            # An episode may have no instruction yet. Preserve its empty text
+            # stream; the body-injected chat prompt is still processed normally.
+            return hidden
         mask = self.causal_mask(hidden, valid, positions)
         rotation = self.decoder.rotary_emb(hidden, positions)
         for layer in self.decoder.layers[start:end]:

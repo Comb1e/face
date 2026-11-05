@@ -1,0 +1,6 @@
+seed = 42
+tasks_per_dataset = 120
+splits = ["train", "val", "test"]
+split_weights = [0.8, 0.1, 0.1]
+preview_hz = 15
+port = 8765

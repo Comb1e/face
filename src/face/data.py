@@ -119,6 +119,27 @@ class EpisodeDataset(Dataset):
         for e in text + reports:
             if not isinstance(e["text"], str) or not np.isfinite(e["time"]):
                 raise ValueError("Invalid text event")
+        for report in reports:
+            if not report["text"].strip() or not float(arrays["time"][0]) <= report[
+                "time"
+            ] <= float(arrays["time"][-1]):
+                raise ValueError(
+                    "Self-report requires nonempty text and an in-episode timestamp"
+                )
+            tick = (
+                int(
+                    torch.searchsorted(
+                        arrays["time"],
+                        torch.tensor(report["time"], dtype=arrays["time"].dtype),
+                        right=True,
+                    )
+                )
+                - 1
+            )
+            if not arrays["valid"][tick]:
+                raise ValueError(
+                    "Self-report timestamp falls in an invalid observation gap"
+                )
         return Episode(row["id"], row["split"], arrays, text, reports, row)
 
 
@@ -153,12 +174,43 @@ class TextFeatureCache:
         temporary.replace(path)
 
 
+def replay_vertices(realized, valid, rig, config):
+    """Causal realized-control replay shared by features and annotation previews."""
+    from .dynamics import oscillator_step
+    from .types import OscillatorState
+
+    z = rig.neutral.new_zeros(1, *rig.neutral.shape)
+    state = OscillatorState(z, z.clone())
+    freq = torch.tensor(
+        config["plant"]["patch_frequency_hz"], device=rig.neutral.device
+    )[rig.patch_ids.clamp_min(0)]
+    for t, frame in enumerate(realized):
+        if t and not valid[t - 1]:
+            state = OscillatorState(z, z.clone())
+        blend = rig.blend(frame[None].to(rig.neutral.device))
+        state = oscillator_step(
+            state,
+            blend - rig.neutral,
+            freq[None, :, None],
+            config["plant"]["patch_damping"],
+            1 / 60,
+        )
+        yield rig.neutral + torch.where(
+            (rig.patch_ids >= 0)[None, :, None], state.position, blend - rig.neutral
+        )
+
+
 def features_from_episode(episode, rig, config):
     """Missing geometry/commands remain explicit; callers mask unsupported losses."""
     retarget_rig = episode.metadata.get("retarget_rig_sha256")
     if retarget_rig and rig is not None and retarget_rig != rig.rig_hash:
         raise ValueError(
             "Retargeted episode rig changed; rerun face prepare-data with the corrected/calibrated rig"
+        )
+    report_rig = episode.metadata.get("self_report_rig_sha256")
+    if report_rig and rig is not None and report_rig != rig.rig_hash:
+        raise ValueError(
+            "Self-report preview rig changed; re-review the observer labels"
         )
     a = episode.arrays
     realized = a["realized"]
@@ -167,30 +219,9 @@ def features_from_episode(episode, rig, config):
         pca, strain = a["pca"].float(), a["strain"].float()
     elif rig is not None:
         # Replay realized trajectories through tissue dynamics, never actuator commands.
-        from .dynamics import oscillator_step
-        from .types import OscillatorState
-
-        z = rig.neutral.new_zeros(1, *rig.neutral.shape)
-        state = OscillatorState(z, z.clone())
         ps = []
         ss = []
-        freq = torch.tensor(
-            config["plant"]["patch_frequency_hz"], device=rig.neutral.device
-        )[rig.patch_ids.clamp_min(0)]
-        for t, frame in enumerate(realized):
-            if t and not a["valid"][t - 1]:
-                state = OscillatorState(z, z.clone())
-            blend = rig.blend(frame[None].to(rig.neutral.device))
-            state = oscillator_step(
-                state,
-                blend - rig.neutral,
-                freq[None, :, None],
-                config["plant"]["patch_damping"],
-                1 / 60,
-            )
-            v = rig.neutral + torch.where(
-                (rig.patch_ids >= 0)[None, :, None], state.position, blend - rig.neutral
-            )
+        for v in replay_vertices(realized, a["valid"], rig, config):
             p, s = rig.features(v)
             ps.append(p[0])
             ss.append(s[0])

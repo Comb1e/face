@@ -122,6 +122,55 @@ def test_real_split_decode_injection_and_all_training_modes(real_qwen):
         assert torch.cuda.max_memory_allocated() < 8 * 1024**3
 
 
+def test_empty_instruction_and_float64_report_timestamp(real_qwen):
+    c, q, device = real_qwen
+    empty = q.tokenize("")
+    assert q.front(empty["input_ids"]).shape == (1, 0, 1024)
+    system = ResearchSystem(c, q).to(device)
+    system.configure_mode(TrainMode.ALIGNMENT)
+    system.train()
+    system.zero_grad(set_to_none=True)
+    time = torch.arange(300, dtype=torch.float64) / 60
+    report_time = float(time[-1])
+    # This timestamp rounds DOWN in float32: an implicit float32 search key
+    # previously dropped the current observation from the report's summary.
+    assert float(torch.tensor(report_time, dtype=torch.float32)) < report_time
+    episode = Episode(
+        "empty-instruction-boundary-fixture",
+        "train",
+        {
+            "time": time,
+            "realized": torch.zeros(300, 51),
+            "valid": torch.ones(300, dtype=torch.bool),
+            "pca": torch.zeros(300, 32),
+            "strain": torch.zeros(300, 16),
+        },
+        [],
+        [{"time": report_time, "text": "Implementation gradient check."}],
+        {},
+    )
+    from face.training import calibrate_language_projector
+
+    reference_tokens = calibrate_language_projector(system, [episode], token_budget=100)
+    assert 0 < reference_tokens < 100 and system.expression.projector_calibrated
+    with patch.object(
+        system.expression, "summarize", wraps=system.expression.summarize
+    ) as summarize:
+        losses, _ = system.loss_for_window(
+            episode, 240, 300, features=torch.zeros(300, 201)
+        )
+        assert summarize.call_args.args[0].shape[1] == 60
+    assert set(losses) == {"language"} and torch.isfinite(losses["language"])
+    losses["language"].backward()
+    assert system.expression.projector[-1].weight.grad.abs().sum() > 0
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in q.named_parameters()
+        if "lora_" in n
+    )
+    system.zero_grad(set_to_none=True)
+
+
 def test_real_flame_runtime_and_full_regulation_window(real_qwen):
     path = os.getenv("FACE_TEST_RIG")
     if not path:

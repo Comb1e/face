@@ -257,7 +257,9 @@ class ResearchSystem(nn.Module):
                         int(
                             torch.searchsorted(
                                 a["time"],
-                                torch.tensor(report["time"], device=device),
+                                torch.tensor(
+                                    report["time"], device=device, dtype=a["time"].dtype
+                                ),
                                 right=True,
                             )
                         )
@@ -462,7 +464,24 @@ def calibrate_language_projector(system, dataset, token_budget=10000):
                 )
                 usable = hidden[:, 1:, :][:, : max(0, token_budget - tokens)]
                 if not usable.numel():
-                    continue
+                    # With no instruction, use training targets only as an
+                    # ordinary-text RMS reference. They never enter the trunk's
+                    # conditioning stream (hidden stays empty), or held-out data.
+                    reference = " ".join(
+                        r["text"]
+                        for r in episode.self_reports
+                        if float(episode.arrays["time"][start])
+                        <= r["time"]
+                        <= float(episode.arrays["time"][end - 1])
+                    )
+                    if not reference:
+                        continue
+                    _, reference_hidden = system.context(reference)
+                    usable = reference_hidden[:, 1:, :][
+                        :, : max(0, token_budget - tokens)
+                    ]
+                    if not usable.numel():
+                        continue
                 pred = e(
                     features[start:end][None],
                     hidden,

@@ -1,0 +1,4 @@
+# Screened differential-coordinate correction of the three failed jaw shapes.
+controls = ["jawLeft", "jawOpen", "jawRight"]
+screen = 0.01
+landmark_weight = 1.0

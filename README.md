@@ -36,8 +36,10 @@ For the full face, supply trusted local research assets, then prepare and inspec
 ```powershell
 python -m face prepare-rig --model assets/flame2023.pkl --landmarks assets/landmark_embedding.npy --masks assets/FLAME_masks.pkl --out assets/rig.npz
 python -m face calibrate --rig assets/rig.npz
-python -m face validate-rig --rig assets/rig.npz
-python -m face simulate --rig assets/rig.npz --controls jawOpen=0.3 mouthSmileLeft=0.5 --out runs/mesh.npz
+python -m face correct-jaw --rig assets/rig.npz --out assets/rig_corrected.npz
+python -m face calibrate --rig assets/rig_corrected.npz
+python -m face validate-rig --rig assets/rig_corrected.npz
+python -m face simulate --rig assets/rig_corrected.npz --controls jawOpen=0.3 mouthSmileLeft=0.5 --out runs/mesh.npz
 ```
 
 Run these commands with the virtual environment activated, or replace `python` with `.\.venv\Scripts\python`. Preparation accepts `.pkl`/`.npy`/`.npz` embeddings and `.pkl`/`.json` masks; point the arguments at your actual filenames. Pickle and object-array inputs must be trusted. Preparation reports unreachable landmark targets. Use `export-shapes` and `import-shapes` to correct them; imported corrections require recalibration.
@@ -45,13 +47,21 @@ Run these commands with the virtual environment activated, or replace `python` w
 The training entry point consumes user-prepared episodes:
 
 ```powershell
-python -m face validate-data --manifest data/prepared/episodes.jsonl
-python -m face train --mode sensing --manifest data/prepared/episodes.jsonl --rig assets/rig.npz --out runs/sensing.pt
+python -m face validate-data --manifest data/prepared-corrected/episodes.jsonl
+python -m face train --mode sensing --manifest data/prepared-corrected/episodes.jsonl --rig assets/rig_corrected.npz --out runs/sensing.pt
 ```
 
 Other modes are `control`, `alignment`, `regulation`, and `joint`. Use `--checkpoint` to initialize a later stage and `--resume` to resume optimizer/progress state. `infer` and `evaluate` require a checkpoint. Run `python -m face --help` or the relevant subcommand's `--help` for arguments.
 
-Local Express4D and MMHead releases can be converted with `prepare-data`; see [conversion commands, split policies and supervision limits](EPISODES.md#prepare-the-local-releases). The prepared manifests are in `data/prepared/`. Text-conditioned imitation uses `text_episodes.jsonl`. Timestamped self-report targets are still absent, so alignment training is not yet supervised.
+Local Express4D and MMHead releases can be converted with `prepare-data`; see [conversion commands, split policies and supervision limits](EPISODES.md#prepare-the-local-releases). The current manifests are in `data/prepared-corrected/`, bound to the corrected rig. Text-conditioned imitation uses `text_episodes.jsonl`. No timestamped facial self-reports were found in the local releases. Review the prepared causal-prefix queue before alignment training:
+
+```powershell
+python -m face label-reports --queue data/self-report-queue
+# Open http://127.0.0.1:8765, review prefixes, write and save descriptions.
+python -m face import-reports --queue data/self-report-queue --out data/alignment-reviewed
+```
+
+See [language-target instructions](EPISODES.md#timestamped-language-targets) for provenance, held-out splits and alignment commands. Human observer labels describe visible state; participant feelings require new recordings. No additional annotation software is needed.
 
 ## Common checks
 
@@ -61,17 +71,17 @@ python -m face download-qwen
 python -m face qwen-check --offline --device cuda
 $env:FACE_TEST_QWEN='1'
 python -m pytest tests/test_qwen_integration.py -q
-$env:FACE_TEST_RIG='assets/rig.npz'
+$env:FACE_TEST_RIG='assets/rig_corrected.npz'
 python -m pytest tests/test_flame_integration.py -q
 ```
 
 The real-model test performs bounded forward/backward checks in all five modes without optimizer training. Geometry tests skip explicitly when a rig is absent. Rig validation includes lip landmark clearance as a proxy; Blender surface inspection is also required before claiming anatomical quality. Simulation time and measured inference latency are reported separately.
 
-On the supplied local FLAME assets, three jaw fits remain above the unchanged 2 mm target: jawLeft 2.12 mm, jawOpen 3.39 mm, jawRight 2.12 mm. `validate-rig` therefore exits with failure until those shapes are corrected. The remaining numerical geometry checks pass. Tests verify that failed acceptance is reported honestly; passing implementation tests does not imply that every fitted shape passes acceptance.
+The corrected local rig passes all numerical geometry checks. The original failed jaw shapes now have landmark RMS errors of 0.59 / 1.36 / 0.57 mm (left/open/right), against the unchanged 2 mm limit. Corrections preserve the original targets, topology, gaze isolation and fully closed jaw/mouth combination. This smooth mesh edit goes beyond FLAME's fitted expression space; surface acceptance still needs a close lip/contact review.
 
 The bounded integration check ran the real Qwen backend, full FLAME runtime and a delayed 120-tick differentiable regulation window on the 8 GB GPU, with about 1.44 GiB peak allocated memory. No learned expression quality or real-time throughput claim follows from this component check.
 
-Blender 5.4.0 Alpha was also checked with the supplied executable: the saved rig preserves topology, all 64 evaluated neutral/control/corrective cases match the simulator, and front/side previews render. Open `runs/face-inspection.blend`; see [Blender commands and correction steps](NEXT_STEPS.md#correct-and-inspect-the-rig). The three jaw fitting failures still require correction.
+Blender 5.4.0 Alpha was also checked with the supplied executable: all 64 evaluated corrected shape cases match the simulator. Open `runs/face-corrected.blend`; front/side previews are in `runs/blender-corrected/`. See [inspection and correction steps](NEXT_STEPS.md#correct-and-inspect-the-rig).
 
 ## Detailed references
 

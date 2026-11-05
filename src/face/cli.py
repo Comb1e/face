@@ -159,6 +159,12 @@ def main(argv=None):
     p = sub.add_parser("calibrate")
     p.add_argument("--rig", required=True)
     p.add_argument("--frames", type=int)
+    p = sub.add_parser(
+        "correct-jaw", help="Smooth the three failed jaw shapes; keep original targets"
+    )
+    p.add_argument("--rig", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--settings")
     p = sub.add_parser("validate-rig")
     p.add_argument("--rig", required=True)
     p = sub.add_parser("export-shapes")
@@ -198,6 +204,21 @@ def main(argv=None):
     )
     p.add_argument("--manifest", required=True)
     p.add_argument("--out", help="Optional JSON report (must not exist)")
+    p = sub.add_parser(
+        "prepare-reports", help="Prepare a human causal-prefix labeling queue"
+    )
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--rig", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--tasks-per-dataset", type=int)
+    p = sub.add_parser("label-reports", help="Serve the local human labeling interface")
+    p.add_argument("--queue", required=True)
+    p.add_argument("--port", type=int)
+    p = sub.add_parser(
+        "import-reports", help="Import accepted human responses into new manifests"
+    )
+    p.add_argument("--queue", required=True)
+    p.add_argument("--out", required=True)
     for name in ("train", "evaluate", "infer"):
         p = sub.add_parser(name)
         p.add_argument("--rig")
@@ -265,6 +286,10 @@ def main(argv=None):
                     "informativeness_r2": meta["informativeness_r2"],
                 }
             )
+        elif args.command == "correct-jaw":
+            from .rig_edit import correct_jaw_shapes
+
+            emit(correct_jaw_shapes(args.rig, args.out, args.settings))
         elif args.command == "validate-rig":
             from .validation import validate_rig
 
@@ -320,6 +345,26 @@ def main(argv=None):
                 with path.open("x", encoding="utf-8") as stream:
                     json.dump(report, stream, indent=2)
             emit(report)
+        elif args.command == "prepare-reports":
+            from .annotation import prepare_queue
+
+            emit(
+                prepare_queue(
+                    args.manifest,
+                    args.rig,
+                    args.out,
+                    config,
+                    tasks_per_dataset=args.tasks_per_dataset,
+                )
+            )
+        elif args.command == "label-reports":
+            from .annotation import serve_queue
+
+            serve_queue(args.queue, config, args.port)
+        elif args.command == "import-reports":
+            from .annotation import import_reports
+
+            emit(import_reports(args.queue, args.out, config))
         elif args.command == "qwen-check":
             from .qwen import QwenBridge
 
