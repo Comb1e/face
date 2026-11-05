@@ -140,21 +140,22 @@ def evaluate(system, dataset):
                 for name, value in losses.items():
                     sums[name] = sums.get(name, 0) + float(value)
                     counts[name] = counts.get(name, 0) + 1
-                valid = labels["state_valid"][start:end].to(device)
+                fields = labels["state_valid"][start:end].to(device)
+                known, stage_known = fields[:, 12:24], fields[:, 0]
                 target = labels["state"][start:end].to(device)
                 predicted = pred.state[0]
                 flags = predicted[:, 12:24] >= 0.5
                 true = target[:, 12:24] >= 0.5
-                tp += (flags & true & valid[:, None]).sum(0)
-                fp += (flags & ~true & valid[:, None]).sum(0)
-                fn += (~flags & true & valid[:, None]).sum(0)
+                tp += (flags & true & known).sum(0)
+                fp += (flags & ~true & known).sum(0)
+                fn += (~flags & true & known).sum(0)
                 stage_correct += int(
                     (
                         (predicted[:, :4].argmax(-1) == target[:, :4].argmax(-1))
-                        & valid
+                        & stage_known
                     ).sum()
                 )
-                stage_count += int(valid.sum())
+                stage_count += int(stage_known.sum())
     return {
         **system.run_metadata(),
         "episodes": len(dataset),

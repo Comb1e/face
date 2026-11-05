@@ -570,15 +570,15 @@ def fit(system, dataset, out, *, epochs=1, max_steps=None, resume=None):
     ):
         calibrate_language_projector(system, dataset)
     positives = torch.zeros(12)
-    count = 0
+    count = torch.zeros(12)
     for episode in dataset:
         labels = labels_for_episode(
             episode.arrays["realized"], config, episode.arrays["valid"]
         )
-        valid = labels["state_valid"]
-        positives += labels["state"][valid, 12:24].sum(0)
-        count += int(valid.sum())
-    probability = (positives / max(count, 1)).clamp_min(1e-6)
+        known = labels["state_valid"][:, 12:24]
+        positives += (labels["state"][:, 12:24] * known).sum(0)
+        count += known.sum(0)
+    probability = (positives / count.clamp_min(1)).clamp_min(1e-6)
     system.positive_weight = (
         ((1 - probability) / probability)
         .clamp_max(10)

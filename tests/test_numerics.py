@@ -70,7 +70,11 @@ def test_causal_labels_hysteresis_and_forecast_censoring():
         labels["state"][:50], labels_for_episode(changed, c)["state"][:50]
     )
     stages = labels["state"][:, :4].argmax(-1)
-    assert set(stages.tolist()) == {0, 1, 2, 3}
+    # Neutral raw stages need no derivative; the median window needs no
+    # pre-reset stages, so a neutral start is known from its third frame.
+    known = labels["state_valid"][:, 0]
+    assert not known[:2].any() and known[2:].all()
+    assert set(stages[known].tolist()) == {0, 1, 2, 3}
     assert (labels["state"][25:40, 4:12].argmax(-1) == 1).all()
     assert not labels["forecast_valid"][-1, :204].any()
     assert (
@@ -79,7 +83,9 @@ def test_causal_labels_hysteresis_and_forecast_censoring():
     )
     assert torch.allclose(labels["forecast"][0, 51:102], a[12])
     neutral = labels_for_episode(torch.zeros(90, 51), c)
-    assert neutral["apex_censored"][0] and not neutral["apex_censored"][-1]
+    # Frames 0-1 may continue an unseen apex, so "no apex" starts at frame 2.
+    assert not neutral["forecast_valid"][:2, 204].any()
+    assert neutral["apex_censored"][2] and not neutral["apex_censored"][-1]
     assert not neutral["forecast_valid"][-1, 204]
     valid = torch.ones(90, dtype=torch.bool)
     valid[6] = False
@@ -88,14 +94,60 @@ def test_causal_labels_hysteresis_and_forecast_censoring():
     # Blink/gaze alone do not change expression intensity/emotion.
     a = torch.zeros(1, 51)
     a[:, 8:18] = 1
-    assert CausalLabeler(c).step(a[0])[:4].argmax() == 0
+    assert CausalLabeler(c).step(a[0])[0][:4].argmax() == 0
     labeler = CausalLabeler(c)
     active = []
     for value in (0.21, 0.15, 0.119):
         frame = torch.zeros(51)
         frame[43] = value
-        active.append(bool(labeler.step(frame)[18]))
-    assert active == [True, True, False]
+        state, known = labeler.step(frame)
+        active.append((bool(state[18]), bool(known[18])))
+    assert active == [(True, True), (True, True), (False, True)]
+    # A flag starting inside its hysteresis band is unknown until it leaves it.
+    labeler = CausalLabeler(c)
+    frame = torch.zeros(51)
+    frame[43] = 0.15
+    assert not labeler.step(frame)[1][18]
+
+
+def test_labels_are_censored_until_history_exists_after_each_reset():
+    c = load_config()
+    # Active stages need n derivative differences (n + 1 frames), then a median
+    # window of known raw stages: the first known frame is n + median_frames.
+    warmup = round(c["labels"]["smoothing_seconds"] * c["plant"]["hz"])
+    warmup += c["labels"]["median_frames"]
+    smile = prototypes()[0]
+    # Counterexample: a smile held from the first frame has no observed onset.
+    held = labels_for_episode(smile.expand(40, 51).clone(), c)
+    stages = held["state"][:, :4].argmax(-1)
+    known = held["state_valid"][:, 0]
+    assert not known[: warmup - 1].any() and known[warmup - 1 :].all()
+    assert not ((stages == 1) & known).any()
+    assert (stages[known] == 2).all() and (held["state"][known, 5] == 1).all()
+    # Emotion follows stage; asymmetry needs no history.
+    assert torch.equal(held["state_valid"][:, 4], known)
+    assert held["state_valid"][:, 24].all()
+    # Time to apex never counts unknown stages: frames whose window starts
+    # before the warm-up ends see the apex only where it is known.
+    assert (held["forecast"][held["forecast_valid"][:, 204], 204] == 0).all()
+    # Gap restart: the frame after a gap is unknown again, then recovers.
+    valid = torch.ones(40, dtype=torch.bool)
+    valid[20] = False
+    gap = labels_for_episode(smile.expand(40, 51).clone(), c, valid)
+    after = gap["state_valid"][:, 0]
+    assert not gap["state_valid"][20].any()
+    assert not after[21 : 21 + warmup - 1].any() and after[21 + warmup - 1 :].all()
+    # Boundary: shorter than the warm-up yields masked stages without failing.
+    short = labels_for_episode(smile.expand(warmup - 1, 51).clone(), c)
+    assert not short["state_valid"][:, :12].any()
+    assert not short["forecast_valid"][:, 204].any()
+    # Intensity inside the neutral hysteresis band leaves the branch unknown.
+    # Once it exits, the median still holds two band-time stages for 2 frames.
+    band = torch.zeros(30, 51)
+    band[:, 43] = 0.12
+    band[25:, 43] = 0.5
+    edge = labels_for_episode(band, c)
+    assert not edge["state_valid"][:27, 0].any() and edge["state_valid"][27:, 0].all()
 
 
 def test_scheduler_coalescing_revision_reset_and_trigger_edges():
