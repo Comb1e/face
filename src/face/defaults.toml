@@ -1,0 +1,87 @@
+[model]
+checkpoint = "Qwen/Qwen3-0.6B"
+revision = "c1899de289a04d12100db370d81485cdf75e47ca"
+tap_depth = 6
+width = 512
+layers = 6
+heads = 8
+ffn = 2048
+summary_tokens = 8
+summary_layers = 2
+lora_rank = 16
+lora_alpha = 32
+max_text_tokens = 128
+max_new_tokens = 64
+window = 60
+
+[plant]
+hz = 60
+frequency_hz = 10.0
+damping = 0.75
+observation_noise = 0.01
+actuator_noise = 0.0
+coupling = 0.03
+asymmetry = 0.02
+gaze_degrees = 25.0
+patch_frequency_hz = [10.0, 10.0, 12.0, 12.0, 20.0, 20.0, 10.0, 10.0, 12.0, 12.0, 12.0, 18.0, 18.0, 18.0, 18.0, 8.0]
+patch_damping = 0.75
+
+[runtime]
+summary_hz = 10
+brain_delay = 0.6
+intent_tau = 0.1
+stage_probability = 0.5
+mismatch = 0.15
+command_active = 0.2
+imminent_apex = 0.15
+
+[labels]
+group_on = 0.20
+group_off = 0.12
+neutral_enter = 0.10
+neutral_leave = 0.15
+derivative_threshold = 0.5
+smoothing_seconds = 0.1
+median_frames = 3
+prototype_similarity = 0.5
+prototype_margin = 0.1
+asymmetry_epsilon = 0.05
+horizons = [6, 12, 18, 30]
+horizon_weights = [1.0, 1.0, 0.8, 0.6]
+
+[training]
+lr = 0.0001
+weight_decay = 0.01
+clip_grad = 1.0
+accumulation = 8
+microbatch = 1
+regulation_ticks = 120
+seed = 42
+language_gradient_scale = 0.1
+jerk_weight = 0.001
+z_prior = 0.001
+gain_prior = 0.01
+intent_dropout = 0.2
+huber_delta = 0.1
+
+[geometry]
+expression_bound = 3.0
+ridge = 0.000001
+landmark_tolerance_m = 0.002
+displacement_bound_m = 0.08
+jaw_open_m = 0.030
+smile_m = 0.012
+brow_raise_m = 0.010
+jaw_rotation_max = 0.6
+jaw_lateral_max = 0.25
+lip_clearance_m = 0.0002
+lip_constraint_weight = 20.0
+landmark_overrides = {}
+cheek_puff_m = 0.008
+cheek_squint_forward_m = 0.003
+cheek_squint_lift_m = 0.004
+calibration_frames = 2048
+pca_components = 32
+informativeness_r2 = 0.9
+lip_tolerance_m = 0.0005
+corrective_pairs = [[24,26],[24,37],[24,31],[24,39],[24,40],[43,37],[44,37],[43,29],[44,30],[8,20],[9,21],[5,26]]

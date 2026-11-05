@@ -1,0 +1,212 @@
+"""User-prepared episodes; this package does not capture or collect participants."""
+
+from __future__ import annotations
+from pathlib import Path
+import json
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+from .config import CONTROLS, fingerprint, file_fingerprint
+from .types import Episode
+
+
+class EpisodeDataset(Dataset):
+    """JSONL: id, split, arrays (.npz), text [{time,text}], optional self_reports.
+
+    Arrays: time [T], realized [T,51]. Optional observed, commands,
+    display_targets [T,51], pca [T,32], strain [T,16], valid [T],
+    gain_targets [T,12], trigger [T], brain_response [T]. Named control_order
+    in the manifest may remap imported channels; unnamed arrays must be canonical.
+    """
+
+    def __init__(self, manifest, split="train"):
+        self.path = Path(manifest).resolve()
+        rows = [
+            json.loads(x)
+            for x in self.path.read_text(encoding="utf-8").splitlines()
+            if x.strip()
+        ]
+        ids = [r["id"] for r in rows]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate episode IDs")
+        # A grouping ID appearing across splits is a concrete leakage error.
+        for key in ("source_motion_id", "participant_id", "scenario_family"):
+            groups = {}
+            for row in rows:
+                if key in row:
+                    group = str(row[key])
+                    groups.setdefault(group, set()).add(row["split"])
+            if any(len(s) > 1 for s in groups.values()):
+                raise ValueError(f"{key} crosses dataset splits")
+        self.rows = [r for r in rows if split is None or r["split"] == split]
+        self.fingerprint = fingerprint(
+            {
+                "rows": rows,
+                "arrays": {
+                    row["arrays"]: file_fingerprint(self.path.parent / row["arrays"])
+                    for row in rows
+                },
+            }
+        )
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        row = self.rows[index]
+        with np.load(self.path.parent / row["arrays"], allow_pickle=False) as f:
+            fields = {
+                "time",
+                "realized",
+                "observed",
+                "commands",
+                "display_targets",
+                "pca",
+                "strain",
+                "valid",
+                "gain_targets",
+                "trigger",
+                "brain_response",
+                "display_valid",
+                "gain_valid",
+            }
+            arrays = {k: torch.from_numpy(f[k].copy()) for k in f.files if k in fields}
+        if "time" not in arrays or "realized" not in arrays:
+            raise ValueError("Episode requires time and realized arrays")
+        n = len(arrays["time"])
+        if (
+            n < 2
+            or not torch.isfinite(arrays["time"]).all()
+            or not torch.allclose(
+                arrays["time"][1:] - arrays["time"][:-1],
+                torch.full((n - 1,), 1 / 60, dtype=arrays["time"].dtype),
+                atol=1e-5,
+                rtol=1e-4,
+            )
+        ):
+            raise ValueError(
+                "Episodes must be uniformly sampled at 60 Hz; resample before loading"
+            )
+        order = row.get("control_order", CONTROLS)
+        if len(order) != len(set(order)) or set(CONTROLS) - set(order):
+            raise ValueError("Invalid or missing named controls")
+        permutation = [list(order).index(name) for name in CONTROLS]
+        for key in ("realized", "observed", "commands", "display_targets"):
+            if key in arrays:
+                x = arrays[key]
+                if x.shape != (n, len(order)):
+                    raise ValueError(f"{key} shape mismatch")
+                arrays[key] = x[:, permutation].float()
+                if (
+                    not torch.isfinite(arrays[key]).all()
+                    or (arrays[key] < 0).any()
+                    or (arrays[key] > 1).any()
+                ):
+                    raise ValueError(f"{key} must be finite in [0,1]")
+        for key, width in (("pca", 32), ("strain", 16), ("gain_targets", 12)):
+            if key in arrays and (
+                arrays[key].shape != (n, width) or not torch.isfinite(arrays[key]).all()
+            ):
+                raise ValueError(f"{key} shape/finite check failed")
+        arrays["valid"] = arrays.get("valid", torch.ones(n, dtype=torch.bool)).bool()
+        if arrays["valid"].shape != (n,):
+            raise ValueError("valid must be [T]")
+        for key in ("trigger", "brain_response", "display_valid", "gain_valid"):
+            if key in arrays and arrays[key].shape != (n,):
+                raise ValueError(f"{key} must be [T]")
+        text = sorted(row.get("text", []), key=lambda e: e["time"])
+        reports = sorted(row.get("self_reports", []), key=lambda e: e["time"])
+        for e in text + reports:
+            if not isinstance(e["text"], str) or not np.isfinite(e["time"]):
+                raise ValueError("Invalid text event")
+        return Episode(row["id"], row["split"], arrays, text, reports, row)
+
+
+class TextFeatureCache:
+    def __init__(self, root, identity):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.identity = identity
+
+    def key(self, ids, attention_mask, positions=None):
+        return fingerprint(
+            {
+                "identity": self.identity,
+                "token_ids": ids.tolist(),
+                "mask": attention_mask.tolist(),
+                "positions": positions.tolist() if positions is not None else None,
+            }
+        )
+
+    def get(self, key):
+        path = self.root / (key + ".pt")
+        return (
+            torch.load(path, map_location="cpu", weights_only=True)
+            if path.is_file()
+            else None
+        )
+
+    def put(self, key, hidden):
+        path = self.root / (key + ".pt")
+        temporary = path.with_suffix(".tmp")
+        torch.save(hidden.detach().cpu().to(torch.bfloat16), temporary)
+        temporary.replace(path)
+
+
+def features_from_episode(episode, rig, config):
+    """Missing geometry/commands remain explicit; callers mask unsupported losses."""
+    a = episode.arrays
+    realized = a["realized"]
+    observed = a.get("observed", realized)
+    if "pca" in a and "strain" in a:
+        pca, strain = a["pca"].float(), a["strain"].float()
+    elif rig is not None:
+        # Replay realized trajectories through tissue dynamics, never actuator commands.
+        from .dynamics import oscillator_step
+        from .types import OscillatorState
+
+        z = rig.neutral.new_zeros(1, *rig.neutral.shape)
+        state = OscillatorState(z, z.clone())
+        ps = []
+        ss = []
+        freq = torch.tensor(
+            config["plant"]["patch_frequency_hz"], device=rig.neutral.device
+        )[rig.patch_ids.clamp_min(0)]
+        for t, frame in enumerate(realized):
+            if t and not a["valid"][t - 1]:
+                state = OscillatorState(z, z.clone())
+            blend = rig.blend(frame[None].to(rig.neutral.device))
+            state = oscillator_step(
+                state,
+                blend - rig.neutral,
+                freq[None, :, None],
+                config["plant"]["patch_damping"],
+                1 / 60,
+            )
+            v = rig.neutral + torch.where(
+                (rig.patch_ids >= 0)[None, :, None], state.position, blend - rig.neutral
+            )
+            p, s = rig.features(v)
+            ps.append(p[0])
+            ss.append(s[0])
+        pca, strain = (
+            torch.stack(ps).to(realized.device),
+            torch.stack(ss).to(realized.device),
+        )
+    else:
+        raise ValueError("Episode requires PCA/strain arrays or a calibrated FLAME rig")
+    velocity = torch.cat(
+        (torch.zeros_like(observed[:1]), (observed[1:] - observed[:-1]) * 60)
+    )
+    velocity[~a["valid"]] = 0
+    velocity[1:][~a["valid"][:-1]] = 0
+    commands = a.get("commands")
+    if commands is None:
+        # Unknown command inputs are explicitly recorded in metadata, never used as
+        # zero command targets or inferred from a human's observed facial motion.
+        commands = torch.zeros_like(realized)
+        episode.metadata["command_history_available"] = False
+    else:
+        episode.metadata["command_history_available"] = True
+    previous = torch.cat((torch.zeros_like(commands[:1]), commands[:-1]))
+    return torch.cat((observed, velocity, previous, pca, strain), -1)

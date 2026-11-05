@@ -1,0 +1,22 @@
+# Working rules
+
+- Explore bold approaches; verify key mathematics with independent controls, boundary cases, and counterexamples.
+- Prefer explicit state machines, shared interfaces, configuration files for reused constants, and parallel independent tool calls.
+- Keep one official design; the latest field layouts in `docs/face-mesh.md` override older dimensions elsewhere.
+- Do not change `docs/` unless explicitly asked. Preserve user datasets, licensed assets, and existing design files.
+- Keep tests lean. Test successful cases, known failures, and boundaries together; avoid repeated full-suite runs and tests of trivial constants.
+- Update README after functional changes. Keep it a quick-start guide with links to implementation details.
+- Use Conventional Commits, including individual parameter adjustments. Never push unless asked; never push directly to main. Use a PR for remote merges and resolve conflicts first.
+- When a remote exists, branch from the latest main. With no remote, keep the local feature branch for review.
+- Keep checkpoints, model weights, generated rigs, datasets, caches, and logs out of Git. Clean task-owned temporary artifacts at session end.
+- Never label fixture geometry, random heads, or untrained outputs as validated face behavior.
+
+# Code structure
+
+- `src/face/config.py`, `defaults.toml`, `types.py`: shared conventions, configuration, and typed state.
+- `geometry.py`, `mesh_io.py`, `dynamics.py`: trusted FLAME preparation, shape corrections, and differentiable simulation.
+- `model.py`, `qwen.py`: causal expression trunk, numerical heads, real checkpoint split, and late body injection.
+- `labels.py`, `data.py`, `losses.py`, `training.py`: causal targets, episode loading, objectives, stage freezing, and resumable checkpoints.
+- `scheduler.py`, `runtime.py`, `validation.py`, `cli.py`: timed brain transitions, offline closed-loop runs, checks, and commands.
+- `tools/blender_rig.py`: Solid-shaded rig inspection in Blender; no live MCP dependency.
+- `tests/`: independent numerical controls and opt-in real-model/real-asset integration checks.
