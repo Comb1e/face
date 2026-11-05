@@ -41,23 +41,25 @@ Keep the original targets when correcting shapes. A change to intended movement 
 
 ## Prepare your data
 
-Use the [episode contract](EPISODES.md) to create a JSONL manifest and numerical arrays. Synchronize text with motion, use the canonical 51 channels, supply display targets for control/regulation, and supply movement descriptions for language alignment. Keep train/validation/test groups separate.
+Your local Express4D and MMHead motions are prepared in `data/prepared/episodes.jsonl`, with a text-conditioned subset in `data/prepared/text_episodes.jsonl`. Read `data/prepared/preparation.json` for counts, split changes, quality masks and source limitations. The source files remain unchanged. Use the [episode contract and conversion commands](EPISODES.md) when adding recordings or rebuilding with a corrected rig. Timestamped causal self-report targets are still missing; whole-clip source descriptions must not be reused as self-report targets.
 
 For capture tools, inspect [Apple's ARKit face-tracking sample and blend-shape interface](https://developer.apple.com/documentation/arkit/tracking-and-visualizing-faces) and [Epic's Live Link Face setup](https://dev.epicgames.com/documentation/en-us/unreal-engine/recording-face-animation-on-ios-device-in-unreal-engine). A supported iOS depth-camera device and Live Link Face are one practical capture route. Unreal Engine is optional for this Python project; install it only if you choose Epic's engine-side recording workflow.
 
-Before using an external dataset such as your Express4D files, check its official release's license, channel definitions, timestamps, identity/subject identifiers and available annotations. Meshes and FLAME expression coefficients require retargeting to this rig's 51 controls. This package does not claim that an uninspected dataset already matches its episode format.
+Express4D is mapped by named ARKit channels. MMHead is retargeted using your installed `E:\Tools\FLAME2020\generic_model.pkl`; low-quality fits are masked or excluded. Known actors/source videos remain in a single split, while missing participant identities remain an explicit evaluation limitation. The KeyframeFace folder has only code and generated examples; its actual captured-motion release is still absent. Dataset licenses remain applicable.
 
 ## Train and evaluate when the data is ready
 
-Run stages with your prepared manifest and accepted rig. Each later stage initializes from the previous checkpoint. These are example commands; they have not been run as training campaigns.
+After accepting a corrected rig, rebuild the prepared data with that rig into a fresh folder. MMHead controls are bound to their retargeting rig's hash, so changing the rig requires retargeting again. Run stages with that matching manifest and rig. Each later stage initializes from the previous checkpoint. These are example commands; they have not been run as training campaigns. The alignment stage requires self-report targets that are not currently present.
 
 ```powershell
-python -m face train --mode sensing --manifest data/episodes.jsonl --rig assets/rig_corrected.npz --out runs/sensing.pt
-python -m face train --mode control --manifest data/episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/sensing.pt --out runs/control.pt --offline
-python -m face train --mode alignment --manifest data/episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/control.pt --out runs/alignment.pt --offline
-python -m face train --mode regulation --manifest data/episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/alignment.pt --out runs/regulation.pt --offline
-python -m face train --mode joint --manifest data/episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/regulation.pt --out runs/joint.pt --offline
-python -m face evaluate --manifest data/episodes.jsonl --split test --rig assets/rig_corrected.npz --checkpoint runs/joint.pt --offline
+python -m face prepare-data --source data --out data/prepared-corrected --mmhead-model E:/Tools/FLAME2020/generic_model.pkl --rig assets/rig_corrected.npz --landmarks assets/landmark_embedding.npy --device cuda
+python -m face train --mode sensing --manifest data/prepared-corrected/episodes.jsonl --rig assets/rig_corrected.npz --out runs/sensing.pt
+python -m face train --mode control --manifest data/prepared-corrected/text_episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/sensing.pt --out runs/control.pt --offline
+# Alignment requires adding genuine timestamped self-report targets first.
+python -m face train --mode alignment --manifest data/prepared-corrected/episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/control.pt --out runs/alignment.pt --offline
+python -m face train --mode regulation --manifest data/prepared-corrected/text_episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/alignment.pt --out runs/regulation.pt --offline
+python -m face train --mode joint --manifest data/prepared-corrected/episodes.jsonl --rig assets/rig_corrected.npz --checkpoint runs/regulation.pt --out runs/joint.pt --offline
+python -m face evaluate --manifest data/prepared-corrected/episodes.jsonl --split test --rig assets/rig_corrected.npz --checkpoint runs/joint.pt --offline
 python -m face infer --rig assets/rig_corrected.npz --checkpoint runs/joint.pt --text 'Give a restrained smile.' --seconds 2 --offline
 ```
 

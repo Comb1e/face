@@ -1,0 +1,17 @@
+version = 1
+seed = 42
+hz = 60
+validation_fraction = 0.10
+unassigned_train_fraction = 0.80
+gap_factor = 1.5
+gap_endpoint_fraction = 0.15
+mmhead_hz = 25
+landmark_tolerance_m = 0.002
+surface_tolerance_m = 0.002
+ridge = 0.00000001
+linear_iterations = 256
+nonlinear_iterations = 8
+vertices_per_patch = 16
+batch_frames = 4096
+geometry_batch_frames = 256
+validation_workers = 8

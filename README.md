@@ -45,10 +45,13 @@ Run these commands with the virtual environment activated, or replace `python` w
 The training entry point consumes user-prepared episodes:
 
 ```powershell
-python -m face train --mode sensing --manifest data/episodes.jsonl --rig assets/rig.npz --out runs/sensing.pt
+python -m face validate-data --manifest data/prepared/episodes.jsonl
+python -m face train --mode sensing --manifest data/prepared/episodes.jsonl --rig assets/rig.npz --out runs/sensing.pt
 ```
 
 Other modes are `control`, `alignment`, `regulation`, and `joint`. Use `--checkpoint` to initialize a later stage and `--resume` to resume optimizer/progress state. `infer` and `evaluate` require a checkpoint. Run `python -m face --help` or the relevant subcommand's `--help` for arguments.
+
+Local Express4D and MMHead releases can be converted with `prepare-data`; see [conversion commands, split policies and supervision limits](EPISODES.md#prepare-the-local-releases). The prepared manifests are in `data/prepared/`. Text-conditioned imitation uses `text_episodes.jsonl`. Timestamped self-report targets are still absent, so alignment training is not yet supervised.
 
 ## Common checks
 

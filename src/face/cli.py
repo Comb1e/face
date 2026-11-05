@@ -180,6 +180,24 @@ def main(argv=None):
     p.add_argument("--device")
     p.add_argument("--offline", action="store_true")
     p.add_argument("--tokens", type=int, default=3)
+    p = sub.add_parser(
+        "prepare-data", help="Convert local Express4D/MMHead to EPISODES.md"
+    )
+    p.add_argument("--source", default="data")
+    p.add_argument("--out", default="data/prepared")
+    p.add_argument("--settings", help="Dataset preparation TOML overrides")
+    p.add_argument("--mmhead-model", help="Trusted local FLAME 2020 generic_model.pkl")
+    p.add_argument("--rig")
+    p.add_argument("--landmarks")
+    p.add_argument("--device")
+    p.add_argument(
+        "--limit", type=int, help="Development-only maximum clips per source"
+    )
+    p = sub.add_parser(
+        "validate-data", help="Check all episode arrays and split groups"
+    )
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--out", help="Optional JSON report (must not exist)")
     for name in ("train", "evaluate", "infer"):
         p = sub.add_parser(name)
         p.add_argument("--rig")
@@ -270,6 +288,38 @@ def main(argv=None):
             )
         elif args.command == "simulate":
             simulate(args, config)
+        elif args.command == "prepare-data":
+            from .preparation import prepare_data
+
+            emit(
+                prepare_data(
+                    args.source,
+                    args.out,
+                    settings_path=args.settings,
+                    mmhead_model=args.mmhead_model,
+                    rig=args.rig,
+                    landmarks=args.landmarks,
+                    device=args.device,
+                    limit=args.limit,
+                    progress=lambda message: print(
+                        message, file=sys.stderr, flush=True
+                    ),
+                )
+            )
+        elif args.command == "validate-data":
+            from .preparation import validate_manifest
+
+            report = validate_manifest(
+                args.manifest,
+                config,
+                progress=lambda message: print(message, file=sys.stderr, flush=True),
+            )
+            if args.out:
+                path = Path(args.out)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump(report, stream, indent=2)
+            emit(report)
         elif args.command == "qwen-check":
             from .qwen import QwenBridge
 

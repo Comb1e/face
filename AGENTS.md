@@ -17,6 +17,7 @@
 - `geometry.py`, `mesh_io.py`, `dynamics.py`: trusted FLAME preparation, shape corrections, and differentiable simulation.
 - `model.py`, `qwen.py`: causal expression trunk, numerical heads, real checkpoint split, and late body injection.
 - `labels.py`, `data.py`, `losses.py`, `training.py`: causal targets, episode loading, objectives, stage freezing, and resumable checkpoints.
+- `preparation.py`, `preparation.toml`, `retarget.py`: read-only source conversion, deterministic grouped splits, bounded FLAME 2020-to-rig fitting, provenance and quality masks.
 - `scheduler.py`, `runtime.py`, `validation.py`, `cli.py`: timed brain transitions, offline closed-loop runs, checks, and commands.
 - `tools/blender_rig.py`, `blender_inspect.py`: dedicated Solid-shaded Blender scene, evaluated shape/topology verification and front/side previews; no live MCP dependency.
 - `tests/`: independent numerical controls and opt-in real-model/real-asset integration checks.

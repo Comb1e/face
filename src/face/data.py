@@ -155,6 +155,11 @@ class TextFeatureCache:
 
 def features_from_episode(episode, rig, config):
     """Missing geometry/commands remain explicit; callers mask unsupported losses."""
+    retarget_rig = episode.metadata.get("retarget_rig_sha256")
+    if retarget_rig and rig is not None and retarget_rig != rig.rig_hash:
+        raise ValueError(
+            "Retargeted episode rig changed; rerun face prepare-data with the corrected/calibrated rig"
+        )
     a = episode.arrays
     realized = a["realized"]
     observed = a.get("observed", realized)
