@@ -15,9 +15,10 @@ from face.preparation import (
     prepare_data,
     resample,
     settings_from_file,
+    subject_baselines,
     timecode_seconds,
 )
-from face.retarget import bounded_fit, coefficients
+from face.retarget import bounded_fit, coefficients, quality_gate
 
 
 def test_capture_mapping_resampling_gaps_and_missing_supervision(tmp_path):
@@ -111,37 +112,54 @@ def test_group_splits_are_order_independent_and_preserve_heldout_captions():
     ].endswith(":2183941")
 
 
-def test_bounded_inverse_solver_against_independent_optimizers():
+SOLVER = dict(iterations=100, tolerance=1e-10)
+
+
+def test_sparse_bounded_solver_against_independent_optimizers():
     torch.manual_seed(52)
-    # Convex case, with an out-of-range target to exercise both active bounds.
-    basis = torch.randn(4, 30, dtype=torch.float64)
-    target = torch.randn(3, 30, dtype=torch.float64)
-    target[0] = -basis[0] + basis[1] * 2
+    # Convex case, with a duplicated column and out-of-range targets so many
+    # variables bind at both bounds. L1 makes the duplicate's split unique.
+    basis = torch.randn(6, 30, dtype=torch.float64)
+    basis[5] = basis[4]
+    target = torch.randn(4, 30, dtype=torch.float64) * 2
+    target[0] = -basis[0] + basis[1] * 2 + basis[4] * 0.5
     gram, rhs = basis @ basis.T, target @ basis.T
     pairs = torch.empty(0, 2, dtype=torch.long)
-    result = bounded_fit(
-        gram, rhs, pairs, ridge=1e-8, linear_iterations=256, nonlinear_iterations=0
-    )
-    for a, y in zip(result, target):
-        expected = lsq_linear(
-            np.concatenate((basis.T.numpy(), np.eye(4) * 1e-4)),
-            np.r_[y.numpy(), np.zeros(4)],
-            bounds=(0, 1),
-            tol=1e-12,
-        ).x
-        assert np.allclose(a.numpy(), expected, atol=2e-5)
-    # Polynomial corrective case: compare objective to an independent SciPy solve.
-    pairs = torch.tensor([[0, 1], [1, 2]])
-    basis = torch.randn(6, 40, dtype=torch.float64)
-    truth = torch.tensor([[0.23, 0.56, 0.78, 0.15]], dtype=torch.float64)
+    ridge = 1e-8
+    for sparsity in (0.0, 0.05):
+        result = bounded_fit(
+            gram, rhs, pairs, ridge=ridge, sparsity=sparsity, **SOLVER
+        )
+        assert ((result >= 0) & (result <= 1)).all()
+        for a, y in zip(result.numpy(), target.numpy()):
+            # Independent: the L1 term is linear on a >= 0, so it shifts the
+            # least-squares target by -sparsity * pinv(D^T) (exact for this D).
+            shift = np.linalg.lstsq(basis.numpy(), np.full(6, sparsity), rcond=None)[0]
+            expected = lsq_linear(
+                np.concatenate((basis.T.numpy(), np.eye(6) * ridge**0.5)),
+                np.r_[y - shift, np.zeros(6)],
+                bounds=(0, 1),
+                tol=1e-14,
+            ).x
+
+            def value(x):
+                r = x @ basis.numpy() - y
+                return r @ r + ridge * x @ x + 2 * sparsity * x.sum()
+
+            assert value(a) <= value(expected) + 1e-9
+        if sparsity:
+            # Equal halves are optimal for duplicated shapes, never one-sided noise.
+            assert np.allclose(result[:, 4], result[:, 5], atol=1e-6)
+    # Polynomial correctives, including a self-pair: compare to L-BFGS-B.
+    pairs = torch.tensor([[0, 1], [1, 2], [3, 3]])
+    basis = torch.randn(7, 40, dtype=torch.float64)
+    truth = torch.tensor([[0.23, 0.56, 0.78, 0.65]], dtype=torch.float64)
     target = coefficients(truth, pairs) @ basis
     gram, rhs = basis @ basis.T, target @ basis.T
-    result = bounded_fit(
-        gram, rhs, pairs, ridge=1e-8, linear_iterations=256, nonlinear_iterations=8
-    )
+    result = bounded_fit(gram, rhs, pairs, ridge=ridge, sparsity=0.0, **SOLVER)
 
     def objective(x):
-        c = np.r_[x, x[0] * x[1], x[1] * x[2]]
+        c = np.r_[x, x[0] * x[1], x[1] * x[2], x[3] ** 2]
         return np.square(c @ basis.numpy() - target.numpy()[0]).sum()
 
     reference = minimize(
@@ -149,10 +167,60 @@ def test_bounded_inverse_solver_against_independent_optimizers():
         np.full(4, 0.5),
         bounds=[(0, 1)] * 4,
         method="L-BFGS-B",
-        options={"ftol": 1e-14, "gtol": 1e-10},
+        options={"ftol": 1e-15, "gtol": 1e-12},
     )
-    assert objective(result.numpy()[0]) <= reference.fun + 1e-8
-    assert np.allclose(result.numpy(), truth.numpy(), atol=2e-5)
+    assert objective(result.numpy()[0]) <= reference.fun + 1e-10
+    assert np.allclose(result.numpy(), truth.numpy(), atol=1e-6)
+    # Boundary: a zero target stays exactly at zero, with no spurious activation.
+    zero = bounded_fit(gram, rhs * 0, pairs, ridge=ridge, sparsity=0.01, **SOLVER)
+    assert not zero.any()
+
+
+def test_quality_gate_rejects_unexplained_motion_and_keeps_ceilings():
+    settings = settings_from_file()
+    mm = 0.001
+    # Columns: zero fit of a 3 mm motion; zero fit of a 0.5 mm (sub-floor)
+    # motion; exact fit; good relative fit beyond the absolute 2 mm ceiling;
+    # landmark ceiling exceeded on an otherwise good fit.
+    landmark = np.array([1.5, 0.4, 0.0, 1.0, 2.5]) * mm
+    surface = np.array([1.9, 0.5, 0.0, 2.4, 1.0]) * mm
+    displacement = np.array([3.0, 0.5, 4.0, 10.0, 8.0]) * mm
+    assert quality_gate(landmark, surface, displacement, settings).tolist() == [
+        False,
+        True,
+        True,
+        False,
+        False,
+    ]
+
+
+def test_subject_baselines_use_neutral_clips_and_flag_small_groups():
+    settings = settings_from_file() | {"baseline_min_frames": 50}
+    rng = np.random.default_rng(3)
+    offset = np.full(53, 0.4, np.float32)
+
+    def clip(level, frames=200):
+        return (offset + level + rng.normal(0, 0.01, (frames, 53))).astype(np.float32)
+
+    smile = clip(0.0)
+    smile[:, 0] += 2.0  # An expressive clip; must not shift the neutral.
+    clips = {
+        "MEAD_M001_neutral_001": clip(0.0),
+        "MEAD_M001_happy_001": smile,
+        # No neutral-labelled clip: all of the group's clips are pooled.
+        "RAVDESS_talk_angry_07_1": clip(0.2),
+        # Too few frames: zero baseline, explicitly flagged.
+        "MEAD_W002_neutral_001": clip(0.0, frames=20),
+    }
+    result = subject_baselines(clips, settings)
+    actor = result["mmhead:MEAD:M001"]
+    assert np.allclose(actor["baseline"], offset, atol=0.02)
+    assert actor["method"].endswith("neutral_clips")
+    pooled = result["mmhead:RAVDESS:07"]
+    assert np.allclose(pooled["baseline"], offset + 0.2, atol=0.02)
+    assert pooled["method"].endswith("all_clips")
+    small = result["mmhead:MEAD:W002"]
+    assert small["method"] == "zero_too_few_frames" and not small["baseline"].any()
 
 
 @pytest.mark.flame
@@ -178,7 +246,7 @@ def test_actual_source_retarget_metrics_match_direct_vertices():
     parameters = np.zeros((3, 53), dtype=np.float32)
     parameters[1, :3] = [0.2, -0.1, 0.3]
     parameters[2, 50:] = [0.05, 0.01, -0.01]
-    controls, lm_error, surface_error = retarget.fit(parameters)
+    controls, lm_error, surface_error, displacement = retarget.fit(parameters)
     with torch.no_grad():
         e = torch.zeros(3, 100)
         e[:, :50] = torch.from_numpy(parameters[:, :50])
@@ -203,6 +271,8 @@ def test_actual_source_retarget_metrics_match_direct_vertices():
         )
     assert np.allclose(lm_error, direct_lm.numpy(), atol=2e-7)
     assert np.allclose(surface_error, direct_surface.numpy(), atol=2e-7)
+    direct_displacement = target[:, retarget.face].square().sum(-1).mean(-1).sqrt()
+    assert np.allclose(displacement, direct_displacement.numpy(), atol=2e-7)
     assert np.max(lm_error[:1]) < 1e-6 and np.isfinite(controls).all()
     assert ((controls >= 0) & (controls <= 1)).all()
     assert not controls[:, 10:18].any()

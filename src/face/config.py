@@ -55,6 +55,23 @@ ASYMMETRY_PAIRS = (
     (47, 48),
     (49, 50),
 )
+# Controls that oppose each other; strong joint activation flags an inverse-fit
+# artefact rather than a plausible expression.
+ANTAGONISTS = tuple(
+    (CONTROLS.index(a), CONTROLS.index(b))
+    for a, b in (
+        ("jawLeft", "jawRight"),
+        ("mouthLeft", "mouthRight"),
+        ("eyeBlinkLeft", "eyeWideLeft"),
+        ("eyeBlinkRight", "eyeWideRight"),
+        ("mouthSmileLeft", "mouthFrownLeft"),
+        ("mouthSmileRight", "mouthFrownRight"),
+        ("mouthPucker", "mouthStretchLeft"),
+        ("mouthPucker", "mouthStretchRight"),
+        ("mouthLowerDownLeft", "mouthShrugLower"),
+        ("mouthLowerDownRight", "mouthShrugLower"),
+    )
+)
 GAZE = tuple(range(10, 18))
 EXPRESSION = tuple(i for i in range(51) if i not in (*GAZE, 8, 9))
 PATCHES = (
