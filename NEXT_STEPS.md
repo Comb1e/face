@@ -14,14 +14,20 @@ The output is a numerical trajectory and mesh sequence. It is not a trained faci
 
 ## Correct and inspect the rig
 
-Install [Blender stable or LTS](https://www.blender.org/download/) for shape inspection. The Python package does not require Blender, its add-on, Unreal Engine, or a live MCP connection. The Blender script is supplied but has not been executed in this environment because Blender is not installed.
+Your Blender installation at `E:\Tools\blender-5.4.0-alpha+main.6f4fc760c138-windows.amd64-release\blender.exe` has been verified. The Python package does not require Blender, its add-on, Unreal Engine, or a live MCP connection. The export and inspection scripts run with Blender's bundled Python and NumPy.
+
+Open `runs/face-inspection.blend` in Blender. It has a dedicated inspection scene, a correctly oriented Solid viewport, 5,023 vertices, 9,976 triangles and 64 shape keys (neutral, 51 controls, 12 corrective residuals). The evaluated neutral, individual controls and corrective pairs match the simulator rig to within 0.000022 mm. Front and side previews are in `runs/blender-inspection-verified/`, with the numerical comparison in `report.json`. This verifies export fidelity; it does not resolve the jaw fitting failures below.
 
 The current bounded fit passes displacement, mirrored motion, gaze isolation, neutral strain, lip-landmark clearance and informativeness checks. **Geometry acceptance still fails**: `jawLeft`, `jawOpen` and `jawRight` have landmark RMS errors of 2.12, 3.39 and 2.12 mm against the unchanged 2 mm requirement. These are explicit fit limitations, not successful geometry acceptance. Lip landmarks are only a contact proxy; inspect actual surfaces and combinations before showing rendered faces to people.
 
 ```powershell
 python -m face export-shapes --rig assets/rig.npz --out runs/shapes
-blender --background --python tools/blender_rig.py -- --rig assets/rig.npz --out runs/face.blend
+$blender = 'E:\Tools\blender-5.4.0-alpha+main.6f4fc760c138-windows.amd64-release\blender.exe'
+& $blender --background --factory-startup --python-exit-code 1 --python tools/blender_rig.py -- --rig assets/rig.npz --out runs/new-face.blend
+& $blender --background runs/new-face.blend --python-exit-code 1 --python tools/blender_inspect.py -- --rig assets/rig.npz --out runs/new-inspection --render
 ```
+
+Outputs must use fresh paths; the scripts refuse to overwrite an existing file or inspection folder. The inspection file contains a `FaceResearch.README` text block. In Object Data Properties, adjust the named shape-key values from 0 to 1. Corrective weights are the product of their two associated controls; their names are recorded in the head object's `corrective_pairs` custom property. Gaze keys intentionally contain no deformation because eye rotation is a separate runtime joint.
 
 Use the exported named OBJ shapes for correction in Blender, preserving vertex and triangle order and the neutral identity. Export the corrected shapes with the same filenames into a separate folder. Corrective files contain `neutral + corrective residual`, not the fully combined expression.
 

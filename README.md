@@ -68,6 +68,8 @@ On the supplied local FLAME assets, three jaw fits remain above the unchanged 2 
 
 The bounded integration check ran the real Qwen backend, full FLAME runtime and a delayed 120-tick differentiable regulation window on the 8 GB GPU, with about 1.44 GiB peak allocated memory. No learned expression quality or real-time throughput claim follows from this component check.
 
+Blender 5.4.0 Alpha was also checked with the supplied executable: the saved rig preserves topology, all 64 evaluated neutral/control/corrective cases match the simulator, and front/side previews render. Open `runs/face-inspection.blend`; see [Blender commands and correction steps](NEXT_STEPS.md#correct-and-inspect-the-rig). The three jaw fitting failures still require correction.
+
 ## Detailed references
 
 - [Face conventions, labels, head layouts, and mesh design](docs/face-mesh.md)
@@ -78,4 +80,5 @@ The bounded integration check ran the real Qwen backend, full FLAME runtime and 
 - [Episode loader and frozen-text cache](src/face/data.py)
 - [Default numerical configuration](src/face/defaults.toml)
 - [Blender inspection script](tools/blender_rig.py)
+- [Blender export verification and previews](tools/blender_inspect.py)
 - [Papers, upstream projects and asset provenance](docs/references.md)
