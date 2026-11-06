@@ -184,8 +184,17 @@ class LiveChat:
         ):
             raise ValueError("A prompt contains a reserved Qwen delimiter")
         started = monotonic()
+        system_content = "\n\n".join(
+            part
+            for part in (
+                "The character profile in this message describes you.",
+                system_prompt,
+                "The user prompt describes events currently happening in the external world around you.",
+            )
+            if part
+        )
         messages = [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": system_content},
             *self.messages[1:],
             {"role": "user", "content": text},
         ]
