@@ -25,7 +25,8 @@
     button[aria-pressed=true] { border-color: #7bd7ce; color: #a4efe9 }
     button.primary { background: #8bddd4; border-color: #8bddd4; color: #0d292d; font-weight: 650 }
     textarea { display: block; width: 100%; resize: vertical; min-height: 76px; padding: 10px; margin: 0 0 10px }
-    .personality { margin-top: 16px }
+    #system-prompt { min-width: 0; margin: 16px 0 0; padding: 0; border: 0 }
+    #system-prompt legend { margin-bottom: 8px; padding: 0; font-weight: 650 }
     label { display: block; margin-bottom: 4px }
     :focus-visible { outline: 2px solid #8bddd4; outline-offset: 2px }
     #messages { height: 345px; overflow-y: auto; padding: 4px 16px 12px }
@@ -42,7 +43,7 @@
 <main>
     <header>
         <h1>Live Face Chat</h1>
-        <p class="muted">Define the character's personality, then describe what happens around them.</p>
+        <p class="muted">Fill in the character's profile, then describe what happens around them.</p>
         <p id="warning" role="status"></p>
     </header>
     <div class="layout">
@@ -55,11 +56,16 @@
                 <button type="button" data-yaw="1.570796" aria-pressed="false">Side</button>
             </div>
             <p id="stats" class="muted"></p>
-            <div class="personality">
-                <label for="system-prompt">System prompt <span class="muted">· Character personality</span></label>
-                <textarea id="system-prompt" rows="4" maxlength="16000" autocomplete="off"></textarea>
-                <p class="muted">Optional. Edits apply on the next Send.</p>
-            </div>
+            <fieldset id="system-prompt">
+                <legend>System prompt</legend>
+                <label for="character">Character</label>
+                <textarea id="character" rows="2" maxlength="16000" autocomplete="off"></textarea>
+                <label for="experience">Experience</label>
+                <textarea id="experience" rows="2" maxlength="16000" autocomplete="off"></textarea>
+                <label for="hobbies">Hobbies</label>
+                <textarea id="hobbies" rows="2" maxlength="16000" autocomplete="off"></textarea>
+                <p class="muted">All fields are optional. New session keeps them.</p>
+            </fieldset>
         </section>
         <section aria-label="Conversation">
             <div class="panel row between">
@@ -85,6 +91,7 @@
 
     const $ = id => document.getElementById(id);
     const storageKey = 'face-chat-session';
+    const profileFields = Array.from($('system-prompt').querySelectorAll('textarea'));
     let session, revision = 0, active, stream, mesh, neutral, scene;
     let yaw = 0, pendingFrame, drawn, scheduled = false, inFlight = false;
     let frameTimes = [];
@@ -142,7 +149,6 @@
             drawn = neutral;
             frameTimes = [];
             $('messages').replaceChildren();
-            $('system-prompt').value = '';
             $('prompt').value = '';
             for (const id of ['stats', 'clock', 'error']) $(id).textContent = '';
             const untrained = data.metadata.untrained_components;
@@ -217,7 +223,10 @@
         event.preventDefault();
         if ($('send').disabled) return;
         const text = $('prompt').value;
-        const system_prompt = $('system-prompt').value;
+        const system_prompt = profileFields
+            .filter(field => field.value.trim())
+            .map(field => field.labels[0].textContent + '\n' + field.value)
+            .join('\n\n');
         if (text.trim() && await command('/turn', {text, system_prompt}) && $('prompt').value === text) {
             $('prompt').value = '';
         }
