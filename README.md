@@ -51,6 +51,8 @@ python -m face train --mode sensing --manifest data/prepared-v2/episodes.jsonl -
 
 Other modes are `control`, `alignment`, `regulation`, and `joint`. Use `--checkpoint` to initialize a later stage and `--resume` to resume optimizer/progress state. `infer` and `evaluate` require a checkpoint. Run `python -m face --help` or the relevant subcommand's `--help` for arguments.
 
+Each optimizer step runs its `accumulation` windows as one padded batch, with BF16 compute over FP32 master weights. The first run on a split replays each episode through the rig once and stores the replayed features under `.cache/replay/`; later stages and `evaluate` reuse them. Workers, the cache location, activation recomputation, shuffling, and the checkpoint and log intervals are set in [`training.toml`](src/face/training.toml), and `--settings` overrides them. These settings are outside the configuration fingerprint. Progress goes to stderr and to `<out>.metrics.jsonl`.
+
 Local Express4D and MMHead releases can be converted with `prepare-data`; see [conversion commands, split policies and supervision limits](EPISODES.md#prepare-the-local-releases). The current manifests are in `data/prepared-v2/`, bound to `assets/rig_v2.npz`. Text-conditioned imitation uses `text_episodes.jsonl`. No timestamped facial self-reports were found in the local releases. Review the prepared causal-prefix queue before alignment training:
 
 ```powershell
@@ -90,6 +92,7 @@ Blender 5.4.0 Alpha was checked with the supplied executable: all 70 evaluated s
 - [Episode format and supervision contract](EPISODES.md)
 - [Episode loader and frozen-text cache](src/face/data.py)
 - [Default numerical configuration](src/face/defaults.toml)
+- [Training throughput and schedule settings](src/face/training.toml)
 - [Blender inspection script](tools/blender_rig.py)
 - [Blender export verification and previews](tools/blender_inspect.py)
 - [Papers, upstream projects and asset provenance](docs/references.md)
