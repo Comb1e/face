@@ -91,7 +91,7 @@
             </form>
             <details class="panel prompt-details">
                 <summary>Full Qwen prompt</summary>
-                <p class="muted">Text for the latest turn, including Qwen's chat markers. The face snapshot enters the model separately as vectors.</p>
+                <p class="muted">Text for the latest turn, including Qwen's chat markers. For each reply token, Qwen adds vectors from the latest face frame after this text and before the reply so far.</p>
                 <pre id="qwen-prompt" tabindex="0" aria-label="Qwen prompt text"></pre>
             </details>
         </section>
@@ -165,7 +165,7 @@
             const untrained = data.metadata.untrained_components;
             $('warning').textContent = untrained.includes('summary_language_alignment')
                 ? 'Experimental replies · this checkpoint has no trained face-to-language alignment.'
-                : '';
+                : 'Experimental replies · live face conditioning starts at layer 1. Alignment was trained for layer 7.';
             $('status').textContent = 'Ready';
             schedulePaint();
         } else if (data.kind === 'stopped') {

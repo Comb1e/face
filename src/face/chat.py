@@ -1,4 +1,4 @@
-"""Single-session face chat and Qwen's reversible body-injected cache suffix."""
+"""Single-session face chat with live face conditioning and a text-only cache."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from enum import Enum
 from time import monotonic
 
 import torch
-from transformers.cache_utils import DynamicCache
+from transformers.cache_utils import Cache, DynamicCache
 
 from .runtime import FaceLoop
 from .scheduler import BrainScheduler
@@ -16,7 +16,6 @@ from .types import Intent
 CONTEXT_TOKENS = 2048
 PREFILL_TOKENS = 64
 LAYERS_PER_SLICE = 6
-REACTION_TICKS = 12
 FRAME_INTERVAL = 2
 
 
@@ -27,16 +26,28 @@ def matching_prefix(previous, current):
     return min(len(previous), len(current))
 
 
+class TextCacheView(Cache):
+    """Supply a layer's full attention inputs without retaining suffix KV."""
+
+    def __init__(self, text_cache):
+        super().__init__(layers=text_cache.layers)
+
+    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+        layer = self.layers[layer_idx]
+        return (
+            torch.cat((layer.keys, key_states), dim=-2),
+            torch.cat((layer.values, value_states), dim=-2),
+        )
+
+
 class ConversationCache:
-    """The plain transcript prefix survives each temporary report suffix."""
+    """Cache the canonical text prefix and its shared block-6 tap."""
 
     def __init__(self, qwen):
         self.qwen = qwen
         self.cache = DynamicCache(config=qwen.base.config)
         self.plain_ids = []
         self.front_hidden = None
-        self.body_size = 0
-        self.generated = 0
 
     @property
     def front_length(self):
@@ -51,21 +62,20 @@ class ConversationCache:
                 layer.crop(-remove)
         del self.plain_ids[common:]
         self.front_hidden = self.front_hidden[:, :common] if common else None
-        self.body_size = self.generated = 0
         return common
 
-    def _layers(self, hidden, start, end, rotary_start):
+    def _layers(self, hidden, start, end, rotary_start, *, cache):
         length = hidden.shape[1]
         positions = torch.arange(
             rotary_start, rotary_start + length, device=hidden.device
         )[None]
         for first in range(start, end, LAYERS_PER_SLICE):
-            physical = self.cache.get_seq_length(first)
+            physical = cache.get_seq_length(first)
             valid = torch.ones(
                 (1, physical + length), dtype=torch.bool, device=hidden.device
             )
             with torch.autocast(
-                "cuda", dtype=torch.bfloat16, enabled=start >= 6 and hidden.is_cuda
+                "cuda", dtype=torch.bfloat16, enabled=first >= 6 and hidden.is_cuda
             ):
                 hidden = self.qwen._layers(
                     hidden,
@@ -73,7 +83,7 @@ class ConversationCache:
                     min(first + LAYERS_PER_SLICE, end),
                     positions,
                     valid,
-                    cache=self.cache,
+                    cache=cache,
                 )
             yield
         return hidden
@@ -86,7 +96,7 @@ class ConversationCache:
         """Encode one text chunk up to the shared block-6 tap."""
         start = self.front_length
         chunk = ids[start : start + PREFILL_TOKENS]
-        tap = yield from self._layers(self._embed(chunk), 0, 6, start)
+        tap = yield from self._layers(self._embed(chunk), 0, 6, start, cache=self.cache)
         self.front_hidden = (
             torch.cat((self.front_hidden, tap), dim=1) if start else tap
         )
@@ -98,20 +108,16 @@ class ConversationCache:
             yield from self.prefill_front(ids)
         end = min(start + PREFILL_TOKENS, self.front_length)
         tap = self.front_hidden[:, start:end]
-        yield from self._layers(tap, 6, 28, start)
+        yield from self._layers(tap, 6, 28, start, cache=self.cache)
         self.plain_ids.extend(ids[start:end])
 
-    def inject(self, summary):
+    def next_hidden(self, summary, reply_ids):
+        """Rebuild the face-dependent suffix from embeddings for one next token."""
         body = self.qwen.body_tokens(summary)
-        self.body_size = body.shape[1]
-        hidden = yield from self._layers(body, 6, 28, len(self.plain_ids))
-        return self.qwen.decoder.norm(hidden[:, -1])
-
-    def decode(self, token):
-        start = len(self.plain_ids) + self.body_size + self.generated
-        tap = yield from self._layers(self._embed([token]), 0, 6, start)
-        hidden = yield from self._layers(tap, 6, 28, start)
-        self.generated += 1
+        suffix = torch.cat((body, self._embed(reply_ids)), dim=1)
+        hidden = yield from self._layers(
+            suffix, 0, 28, len(self.plain_ids), cache=TextCacheView(self.cache)
+        )
         return self.qwen.decoder.norm(hidden[:, -1])
 
 
@@ -131,8 +137,7 @@ class Turn:
     started: float
     previous_text: tuple
     start_tick: int | None = None
-    summary: torch.Tensor | None = None
-    hidden: torch.Tensor | None = None
+    latest_frame: tuple[int, torch.Tensor] | None = None
     tokens: list[int] = field(default_factory=list)
     visible: str = ""
     commit_ids: list[int] | None = None
@@ -162,6 +167,7 @@ class LiveChat:
         self.stop_ids.add(self.tokenizer.convert_tokens_to_ids("<|im_start|>"))
         self.serial = 0
         self.revision = 0
+        self.work = None
         self.reset()
 
     def emit(self, kind, **data):
@@ -177,9 +183,9 @@ class LiveChat:
         )["input_ids"]
 
     def reset(self):
+        self.cancel_work()
         self.revision += 1
         self.turn = None
-        self.work = None
         self.phase = Phase.READY
         self.running = False
         self.face.reset()
@@ -268,8 +274,8 @@ class LiveChat:
         if self.turn is None:
             return
         turn = self.turn
+        self.cancel_work()
         self.turn = None
-        self.work = None
         self.phase = Phase.READY
         self.revision += 1
         self.cache.align(self.render(self.messages))
@@ -280,6 +286,11 @@ class LiveChat:
         self.target_intent = Intent.neutral(1, self.device)
         self.emit("stopped", turn=turn.identifier, error=error)
 
+    def cancel_work(self):
+        if self.work is not None:
+            self.work.close()
+            self.work = None
+
     def tick(self, lag_ms):
         turn = self.turn
         tick = self.face.plant_state.tick
@@ -289,8 +300,9 @@ class LiveChat:
         self.intent = self.scheduler.filter_intent(self.intent, self.target_intent)
         pred, _ = self.face.predict(self.intent)
         reacting = turn is not None and turn.start_tick is not None
-        if reacting and tick == turn.start_tick + REACTION_TICKS:
-            turn.summary = self.system.expression.summarize(pred.hidden)
+        if reacting and tick > turn.start_tick and turn.commit_ids is None:
+            # The last hidden state describes the observation at tick, before advance.
+            turn.latest_frame = tick, pred.hidden[:, -1:].clone()
         observation = self.face.advance(self.intent.command(pred.expression[:, -1]))
         tick += 1
         first = reacting and turn.first_frame_ms is None
@@ -352,21 +364,19 @@ class LiveChat:
         if len(self.cache.plain_ids) < len(turn.prompt):
             yield from self.cache.prefill(turn.prompt)
             return True
-        if turn.summary is None:
+        if turn.latest_frame is None:
             return False
+        face_tick, face_hidden = turn.latest_frame
+        summary = self.system.expression.summarize(face_hidden)
+        hidden = yield from self.cache.next_hidden(summary, turn.tokens)
         if self.phase is Phase.REACTING:
-            turn.hidden = yield from self.cache.inject(turn.summary)
             self.phase = Phase.STREAMING
             if self.intent_trained:
                 delay = round(self.hz * self.system.config["runtime"]["brain_delay"])
                 self.pending_intent = (
-                    turn.start_tick + REACTION_TICKS + delay,
-                    self.system.expression.decode_intent(turn.hidden),
+                    face_tick + delay,
+                    self.system.expression.decode_intent(hidden),
                 )
-            return True
-        hidden = turn.hidden
-        if turn.tokens:
-            hidden = yield from self.cache.decode(turn.tokens[-1])
         token = int(self.qwen.base.lm_head(hidden).argmax(-1).item())
         if token not in self.stop_ids:
             turn.tokens.append(token)
@@ -377,6 +387,7 @@ class LiveChat:
                 "token",
                 turn=turn.identifier,
                 token=token,
+                face_tick=face_tick,
                 text=turn.visible.rstrip("\ufffd"),
             )
         if token in self.stop_ids or len(turn.tokens) >= self.reply_limit:

@@ -31,7 +31,7 @@ def test_stream_preserves_tokens_and_first_frame_while_dropping_stale_frames():
 @pytest.mark.qwen
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @torch.inference_mode()
-def test_real_chat_cache_matches_recompute_across_body_and_turns(device):
+def test_real_chat_text_cache_matches_uncached_live_face_passes(device):
     if os.getenv("FACE_TEST_QWEN") != "1":
         pytest.skip("Set FACE_TEST_QWEN=1 for real-weight integration")
     if device == "cuda" and not torch.cuda.is_available():
@@ -73,35 +73,27 @@ def test_real_chat_cache_matches_recompute_across_body_and_turns(device):
         assert cache.front_hidden is tap
         return reused
 
-    def report(ids, body, *, near_tie=False):
-        response = torch.empty((1, 0), dtype=torch.long, device=device)
-        input_ids = torch.tensor([ids], device=device)
-        cached = finish(cache.inject(body))
-        for step in range(2):
-            expected, _ = qwen.body_forward(input_ids, body, response_ids=response)
-            a = qwen.base.lm_head(cached).float()
-            b = qwen.base.lm_head(expected[:, -1]).float()
-            if device == "cpu":
-                torch.testing.assert_close(a, b, atol=0.001, rtol=0.0001)
-            if device == "cuda" and near_tie and step == 0:
-                # Cached and full SDPA use different BF16 kernel shapes here.
-                # The boundary fixture can swap two close leading candidates.
-                assert set(a.topk(2).indices[0].tolist()) == set(
-                    b.topk(2).indices[0].tolist()
-                )
-                assert (b.max() - b[0, a.argmax()]).item() <= 1.0
-            else:
-                assert a.argmax(-1).item() == b.argmax(-1).item()
-            token = b.argmax(-1, keepdim=True)
-            response = torch.cat((response, token), 1)
-            cached = finish(cache.decode(token.item()))
-        assert cache.cache.get_seq_length(0) == len(ids) + 2
-        assert cache.cache.get_seq_length(6) == len(ids) + 13
+    def embed(ids):
+        return qwen.decoder.embed_tokens(
+            torch.tensor([ids], device=device, dtype=torch.long)
+        )
+
+    def logits(ids, body, reply):
+        hidden = finish(cache.next_hidden(body, reply))
+        actual = qwen.base.lm_head(hidden).float()
+        full = torch.cat((embed(ids), qwen.body_tokens(body), embed(reply)), dim=1)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+            expected = qwen.base(inputs_embeds=full, use_cache=False, logits_to_keep=1)
+            expected = expected.logits[:, -1].float()
+        if device == "cpu":
+            torch.testing.assert_close(actual, expected, atol=0.001, rtol=0.0001)
+        assert actual.argmax(-1).item() == expected.argmax(-1).item()
+        return actual
 
     ids = render(True)
     assert prefill(ids) == 0
-    body = torch.zeros(1, 8, 1024, device=device)
-    report(ids, body)
+    body = torch.randn(1, 8, 1024).to(device) * 0.02
+    first_token = logits(ids, body, []).argmax(-1).item()
     messages.append({"role": "assistant", "content": "My eyebrows rise."})
     completed = render(False)
     assert prefill(completed) > 0
@@ -118,11 +110,24 @@ def test_real_chat_cache_matches_recompute_across_body_and_turns(device):
         text in prompt
         for text in ("Raise your eyebrows", "My eyebrows rise", "add a small smile")
     )
-    report(second, body + 0.02, near_tie=True)
-    pending = cache.inject(body)
-    cache.align(second)
+    retained = [
+        (layer.keys, layer.values, layer.keys.clone(), layer.values.clone())
+        for layer in cache.cache.layers
+    ]
+    reply = [first_token, *qwen.tokenizer.encode(" I feel")]
+    first = logits(second, body, reply)
+    changed = logits(second, -body, reply)
+    assert (first - changed).abs().max().item() > 0.1
+    pending = cache.next_hidden(body, reply)
     next(pending)
     pending.close()
+    for layer, (key, value, original_key, original_value) in zip(
+        cache.cache.layers, retained, strict=True
+    ):
+        assert layer.keys is key and layer.values is value
+        assert torch.equal(layer.keys, original_key)
+        assert torch.equal(layer.values, original_value)
+        assert layer.get_seq_length() == len(second)
     assert cache.align(completed) == prefix
     assert cache.front_length == prefix
     assert all(cache.cache.get_seq_length(i) == prefix for i in range(28))

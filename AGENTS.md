@@ -21,7 +21,7 @@
 - `preparation.py`, `preparation.toml`, `retarget.py`: read-only source conversion, deterministic grouped splits, subject-neutral baselines, sparse bounded FLAME 2020-to-rig fitting, provenance, quality gates and semantic diagnostics.
 - `annotation.py`, `annotation.html`, `annotation.toml`: causal-prefix human review, local mesh previews, and provenance-checked language-target imports.
 - `scheduler.py`, `runtime.py`, `validation.py`, `cli.py`: timed brain transitions, offline closed-loop runs, checks, and commands.
-- `chat.py`, `chat_server.py`, `chat.html`, `mesh.js`: live session, split Qwen KV cache, token and vertex streams, and shared WebGL preview.
+- `chat.py`, `chat_server.py`, `chat.html`, `mesh.js`: live session, text-only Qwen cache, current-frame conditioning, token and vertex streams, and shared WebGL preview.
 - `tools/blender_rig.py`, `blender_inspect.py`: dedicated Solid-shaded Blender scene, evaluated shape/topology verification and front/side previews; no live MCP dependency.
 - `tools/retarget_sweep.py`, `retarget_acceptance.py`: L1-weight sweep with a SciPy solver check, and pre-registered checks of a rebuilt bundle.
 - `tests/`: independent numerical controls and opt-in real-model/real-asset integration checks.
