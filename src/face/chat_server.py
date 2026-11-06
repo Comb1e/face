@@ -123,7 +123,7 @@ class ChatWorker:
                 first = not self.chat.running
                 previous_turn = self.chat.turn
                 try:
-                    self.chat.submit(data["text"])
+                    self.chat.submit(data["text"], data["system_prompt"])
                 except (RuntimeError, ValueError):
                     if previous_turn is None:
                         self.chat.stop()
@@ -307,7 +307,7 @@ def serve_chat(system, port=8766):
                 return
             try:
                 length = int(self.headers.get("Content-Length", 0))
-                if not 0 < length <= 65536:
+                if not 0 < length <= 256 * 1024:
                     raise ValueError("Invalid request size")
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict):
@@ -317,6 +317,7 @@ def serve_chat(system, port=8766):
                     session=body.get("session"),
                     revision=body.get("revision"),
                     text=body.get("text"),
+                    system_prompt=body.get("system_prompt", ""),
                 )
                 self.reply(200, {"accepted": True})
             except (RuntimeError, ValueError) as error:

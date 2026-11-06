@@ -9,7 +9,6 @@ from time import monotonic
 import torch
 from transformers.cache_utils import DynamicCache
 
-from .qwen import REPORT_SYSTEM
 from .runtime import FaceLoop
 from .scheduler import BrainScheduler
 from .types import Intent
@@ -104,7 +103,7 @@ class Phase(str, Enum):
 @dataclass
 class Turn:
     identifier: int
-    text: str
+    messages: list[dict[str, str]]
     prompt: list[int]
     reused: int
     start_tick: int
@@ -165,28 +164,35 @@ class LiveChat:
         self.face.reset()
         self.scheduler.reset()
         self.cache = ConversationCache(self.qwen)
-        self.messages = [{"role": "system", "content": REPORT_SYSTEM}]
+        self.messages = [{"role": "system", "content": ""}]
         self.face_tokens = []
         self.intent = self.target_intent = Intent.neutral(1, self.device)
         self.pending_intent = None
         self.emit("reset", metadata=self.metadata)
 
-    def submit(self, text):
+    def submit(self, text, system_prompt=""):
         if self.turn is not None:
             raise ValueError("A reply is already in progress")
         if not isinstance(text, str) or not text.strip():
-            raise ValueError("Enter a prompt")
-        text = text.strip()
+            raise ValueError("Enter an environment prompt")
+        if not isinstance(system_prompt, str):
+            raise ValueError("The system prompt must be text")
         if any(
-            marker in text for marker in ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
+            marker in content
+            for content in (system_prompt, text)
+            for marker in ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
         ):
-            raise ValueError("The prompt contains a reserved Qwen delimiter")
+            raise ValueError("A prompt contains a reserved Qwen delimiter")
         started = monotonic()
-        user = {"role": "user", "content": text}
-        ids = self.render([*self.messages, user], generate=True)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            *self.messages[1:],
+            {"role": "user", "content": text},
+        ]
+        ids = self.render(messages, generate=True)
         if len(ids) + self.body_size + self.reply_limit > CONTEXT_TOKENS:
             raise ValueError(
-                "Conversation context is full. Shorten this prompt or start a new session."
+                "Conversation context is full. Shorten the prompts or start a new session."
             )
         start_tick = self.face.plant_state.tick
         previous = self.face_tokens, self.face.text_hidden, self.face.text_times
@@ -194,7 +200,7 @@ class LiveChat:
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         self.turn = Turn(
-            self.serial, text, ids, self.cache.align(ids), start_tick, started, previous
+            self.serial, messages, ids, self.cache.align(ids), start_tick, started, previous
         )
         delimiter = "\n" if self.face_tokens else ""
         extra = self.tokenizer.encode(delimiter + text, add_special_tokens=False)
@@ -277,7 +283,7 @@ class LiveChat:
             if len(self.cache.plain_ids) < min(CONTEXT_TOKENS, len(turn.commit_ids)):
                 yield from self.cache.prefill(turn.commit_ids[:CONTEXT_TOKENS])
             else:
-                self.messages.extend(self.turn_messages(turn))
+                self.messages = turn.messages
                 self.turn = None
                 self.phase = Phase.READY
                 self.emit(
@@ -326,13 +332,7 @@ class LiveChat:
                 text=turn.visible.rstrip("\ufffd"),
             )
         if token in self.stop_ids or len(turn.tokens) >= self.reply_limit:
-            turn.commit_ids = self.render([*self.messages, *self.turn_messages(turn)])
+            turn.messages.append({"role": "assistant", "content": turn.visible})
+            turn.commit_ids = self.render(turn.messages)
             self.cache.align(turn.commit_ids)
         return True
-
-    @staticmethod
-    def turn_messages(turn):
-        return [
-            {"role": "user", "content": turn.text},
-            {"role": "assistant", "content": turn.visible},
-        ]
