@@ -190,6 +190,7 @@ class LiveChat:
                 "The character profile in this message describes you.",
                 system_prompt,
                 "The user prompt describes events currently happening in the external world around you.",
+                "You need to react according to your character setting.",
             )
             if part
         )
