@@ -8,6 +8,9 @@ from torch.utils.checkpoint import checkpoint
 from .data import TextFeatureCache
 
 
+REPORT_SYSTEM = "Describe only the observed facial movement. Do not infer feelings."
+
+
 class QwenBridge(nn.Module):
     def __init__(self, config, *, device="cpu", local_files_only=False, cache_dir=None):
         super().__init__()
@@ -93,7 +96,7 @@ class QwenBridge(nn.Module):
                     [
                         {
                             "role": "system",
-                            "content": "Describe only the observed facial movement. Do not infer feelings.",
+                            "content": REPORT_SYSTEM,
                         },
                         {"role": "user", "content": t},
                     ],
@@ -114,7 +117,9 @@ class QwenBridge(nn.Module):
             **padding,
         ).to(self.markers.device)
 
-    def causal_mask(self, hidden, valid=None, positions=None):
+    def causal_mask(
+        self, hidden, valid=None, positions=None, *, cache=None, layer=None
+    ):
         # Match upstream mask selection as well as mask semantics. Explicit additive
         # masks select a different BF16 GQA kernel and can change greedy decoding.
         from transformers.masking_utils import create_causal_mask
@@ -123,17 +128,18 @@ class QwenBridge(nn.Module):
             config=self.base.config,
             inputs_embeds=hidden,
             attention_mask=valid,
-            past_key_values=None,
+            past_key_values=cache,
             position_ids=positions,
+            layer_idx=layer,
         )
 
-    def _layers(self, hidden, start, end, positions, valid=None):
+    def _layers(self, hidden, start, end, positions, valid=None, *, cache=None):
         hidden = hidden.to(self.decoder.embed_tokens.weight.dtype)
         if hidden.shape[1] == 0:
             # An episode may have no instruction yet. Preserve its empty text
             # stream; the body-injected chat prompt is still processed normally.
             return hidden
-        mask = self.causal_mask(hidden, valid, positions)
+        mask = self.causal_mask(hidden, valid, positions, cache=cache, layer=start)
         rotation = self.decoder.rotary_emb(hidden, positions)
         for layer in self.decoder.layers[start:end]:
 
@@ -143,7 +149,8 @@ class QwenBridge(nn.Module):
                     attention_mask=mask,
                     position_ids=positions,
                     position_embeddings=rotation,
-                    use_cache=False,
+                    past_key_values=cache,
+                    use_cache=cache is not None,
                 )
 
             if (
@@ -225,8 +232,7 @@ class QwenBridge(nn.Module):
             else torch.cat((attention_mask, torch.ones_like(response_ids)), 1)
         )
         front = self.front(text_ids, valid, positions)
-        markers = self.markers[None].expand(b, -1, -1).to(front.dtype)
-        body = torch.cat((markers[:, :1], summaries.to(front.dtype), markers[:, 1:]), 1)
+        body = self.body_tokens(summaries)
         hidden = torch.cat((front[:, :p], body, front[:, p:]), 1)
         brain_valid = torch.cat(
             (
@@ -242,6 +248,11 @@ class QwenBridge(nn.Module):
             result = self.finish(hidden, brain_positions, attention_mask=brain_valid)
         intent_index = p + extra - 1
         return result, intent_index
+
+    def body_tokens(self, summaries):
+        dtype = self.decoder.embed_tokens.weight.dtype
+        markers = self.markers[None].expand(len(summaries), -1, -1).to(dtype)
+        return torch.cat((markers[:, :1], summaries.to(dtype), markers[:, 1:]), 1)
 
     def language_loss(self, input_ids, summaries, response_ids):
         if response_ids.numel() == 0:

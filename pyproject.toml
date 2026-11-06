@@ -19,7 +19,7 @@ face = "face.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-face = ["defaults.toml", "preparation.toml", "annotation.toml", "annotation.html", "training.toml"]
+face = ["defaults.toml", "preparation.toml", "annotation.toml", "annotation.html", "training.toml", "chat.html", "mesh.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

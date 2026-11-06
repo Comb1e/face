@@ -51,6 +51,14 @@ python -m face train --mode sensing --manifest data/prepared-v2/episodes.jsonl -
 
 Other modes are `control`, `alignment`, `regulation`, and `joint`. Use `--checkpoint` to initialize a later stage and `--resume` to resume optimizer/progress state. `infer` and `evaluate` require a checkpoint. Run `python -m face --help` or the relevant subcommand's `--help` for arguments.
 
+Start a live conversation with your trained controller:
+
+```powershell
+.\.venv\Scripts\python -m face chat --checkpoint runs/control.pt --rig assets/rig_v2.npz --device cuda --offline
+```
+
+Open [http://127.0.0.1:8766](http://127.0.0.1:8766). The face reacts as the reply streams. Each session retains the conversation in Qwen's KV cache within its 2,048-token budget. The page identifies checkpoints with untrained facial self-reports. **Stop** discards the current turn, and **New session** clears the conversation and face state.
+
 Each optimizer step runs its `accumulation` windows as one padded batch, with BF16 compute over FP32 master weights. The first run on a split replays each episode through the rig once and stores the replayed features under `.cache/replay/`; later stages and `evaluate` reuse them. Workers, the cache location, activation recomputation, shuffling, and the checkpoint and log intervals are set in [`training.toml`](src/face/training.toml), and `--settings` overrides them. These settings are outside the configuration fingerprint. Progress goes to stderr and to `<out>.metrics.jsonl`.
 
 Local Express4D and MMHead releases can be converted with `prepare-data`; see [conversion commands, split policies and supervision limits](EPISODES.md#prepare-the-local-releases). The current manifests are in `data/prepared-v2/`, bound to `assets/rig_v2.npz`. Text-conditioned imitation uses `text_episodes.jsonl`. No timestamped facial self-reports were found in the local releases. Review the prepared causal-prefix queue before alignment training:

@@ -7,7 +7,7 @@ from .types import Intent
 from .scheduler import BrainScheduler
 
 
-class ClosedLoopRuntime:
+class FaceLoop:
     def __init__(self, system):
         if system.qwen is None:
             raise ValueError("Runtime requires the real Qwen backend")
@@ -25,12 +25,43 @@ class ClosedLoopRuntime:
         rig = self.system.plant.geometry
         p, s = rig.features(rig.neutral[None])
         self.features = [torch.cat((torch.zeros(1, 153, device=device), p, s), -1)]
+        self.text_hidden = None
+        self.text_times = None
+
+    def predict(self, intent):
+        history = torch.stack(self.features, 1)
+        start = self.plant_state.tick - history.shape[1] + 1
+        times = (
+            torch.arange(start, start + history.shape[1], device=history.device)[None]
+            / self.config["plant"]["hz"]
+        )
+        pred = self.system.expression(
+            history,
+            self.text_hidden,
+            intent=intent,
+            times=times,
+            text_times=self.text_times,
+        )
+        return pred, history
+
+    def advance(self, command):
+        self.plant_state, observation = self.system.plant.step(
+            command, self.plant_state
+        )
+        self.features.append(observation.features)
+        if len(self.features) > self.config["model"]["window"]:
+            self.features = self.features[-self.config["model"]["window"] :]
+        return observation
+
+
+class ClosedLoopRuntime(FaceLoop):
+    def reset(self):
+        super().reset()
         if hasattr(self, "scheduler"):
             self.scheduler.reset()
         else:
             self.scheduler = BrainScheduler(self.config)
         self.text = ""
-        self.text_hidden = None
         self.reports = []
         self.latencies = []
         self.latest_summaries = None
@@ -58,15 +89,7 @@ class ClosedLoopRuntime:
                 {k: v for k, v in ready.items() if k != "intent"} | {"applied_at": now}
             )
         self.intent = self.scheduler.filter_intent(self.intent, self.target_intent)
-        history = torch.stack(self.features[-self.config["model"]["window"] :], 1)
-        start = max(0, self.plant_state.tick - history.shape[1] + 1)
-        times = (
-            torch.arange(start, start + history.shape[1], device=history.device)[None]
-            / 60
-        )
-        pred = self.system.expression(
-            history, self.text_hidden, intent=self.intent, times=times
-        )
+        pred, history = self.predict(self.intent)
         if now + 1e-9 >= self.next_summary_time or self.latest_summaries is None:
             self.latest_summaries = self.system.expression.summarize(pred.hidden)
             self.next_summary_time = now + 1 / self.config["runtime"]["summary_hz"]
@@ -97,10 +120,5 @@ class ClosedLoopRuntime:
                     **self.system.run_metadata(),
                 },
             )
-        self.plant_state, observation = self.system.plant.step(
-            command, self.plant_state
-        )
-        self.features.append(observation.features)
-        if len(self.features) > self.config["model"]["window"]:
-            self.features = self.features[-self.config["model"]["window"] :]
+        observation = self.advance(command)
         return observation, pred, command

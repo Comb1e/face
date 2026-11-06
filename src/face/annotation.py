@@ -291,6 +291,11 @@ def serve_queue(path, config, port=None):
                         .read_text(encoding="utf-8"),
                         "text/html",
                     )
+                elif self.path == "/mesh.js":
+                    self.send(
+                        200, Path(__file__).with_name("mesh.js").read_text(encoding="utf-8"),
+                        "text/javascript",
+                    )
                 elif self.path == "/tasks":
                     saved = responses(path, tasks)
                     self.send(

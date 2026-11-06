@@ -213,9 +213,9 @@ def main(argv=None):
     )
     p.add_argument("--queue", required=True)
     p.add_argument("--out", required=True)
-    for name in ("train", "evaluate", "infer"):
+    for name in ("train", "evaluate", "infer", "chat"):
         p = sub.add_parser(name)
-        p.add_argument("--rig")
+        p.add_argument("--rig", required=name == "chat")
         p.add_argument("--device")
         p.add_argument("--offline", action="store_true")
         p.add_argument("--checkpoint", required=name != "train")
@@ -239,6 +239,8 @@ def main(argv=None):
             p.add_argument("--text", required=True)
             p.add_argument("--seconds", type=float, default=2)
             p.add_argument("--out", default="runs/inference.npz")
+        if name == "chat":
+            p.add_argument("--port", type=int, default=8766)
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -415,6 +417,10 @@ def main(argv=None):
             if saved is not None and args.config is None:
                 config = saved["config"]
             mode = args.mode if args.command == "train" else saved["mode"]
+            if args.command == "chat" and saved["qwen_identity"] is None:
+                raise ValueError(
+                    "Live chat requires a checkpoint with Qwen, such as a control checkpoint"
+                )
             system = build_system(
                 args,
                 config,
@@ -462,6 +468,10 @@ def main(argv=None):
                             load_settings(args.settings),
                         )
                     )
+                elif args.command == "chat":
+                    from .chat_server import serve_chat
+
+                    serve_chat(system, args.port)
                 else:
                     from .runtime import ClosedLoopRuntime
 

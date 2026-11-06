@@ -16,31 +16,20 @@ body{font:16px system-ui,sans-serif;background:#f2f4f7;color:#172332;margin:0}ma
 <label><input id="review" type="checkbox"> I reviewed this prefix and wrote only what it supports.</label>
 <div class="row"><button id="save" class="primary">Save and next</button><button id="skip">Skip</button><button id="previous">Previous</button><button id="next">Next pending</button></div><p id="status" role="status"></p><p id="error" role="alert"></p>
 </div><p class="muted">Responses save locally after each action. Stop the Python server with Ctrl+C. Import accepted reports with the command in this queue’s README.txt. Saving here does not run training.</p>
-</main><script>
-'use strict';
+</main><script type="module">
+import {meshView} from "./mesh.js";
 const $=id=>document.getElementById(id);let tasks=[],index=0,preview=null,frameIndex=0,yaw=0,playing=false,playStart=0,loadVersion=0;
 async function api(path,options){const response=await fetch(path,options);const data=await response.json();if(!response.ok)throw Error(data.error||'Request failed');return data;}
 function fail(error){$('error').textContent=error.message;}
-const canvas=$('face'),gl=canvas.getContext('webgl');
-if(!gl)throw Error('This browser needs WebGL enabled for face previews.');
-function shader(kind,source){const s=gl.createShader(kind);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s;}
-const program=gl.createProgram();
-gl.attachShader(program,shader(gl.VERTEX_SHADER,'attribute vec3 p;attribute vec3 n;uniform vec3 center;uniform vec3 scale;uniform float yaw;varying vec3 normal;void main(){vec3 v=p-center;float c=cos(yaw),s=sin(yaw);mat3 r=mat3(c,0.,s,0.,1.,0.,-s,0.,c);v=r*v;normal=r*n;gl_Position=vec4(v*scale,1.);}'));
-gl.attachShader(program,shader(gl.FRAGMENT_SHADER,'precision mediump float;varying vec3 normal;void main(){vec3 n=normalize(normal);float light=.32+.68*max(dot(n,normalize(vec3(-.4,.7,1.))),0.);gl_FragColor=vec4(vec3(.76,.80,.85)*light,1.);}'));
-gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
-const position=gl.createBuffer(),normals=gl.createBuffer(),elements=gl.createBuffer();
-for(const [name,buffer] of [['p',position],['n',normals]]){gl.bindBuffer(gl.ARRAY_BUFFER,buffer);const location=gl.getAttribLocation(program,name);gl.enableVertexAttribArray(location);gl.vertexAttribPointer(location,3,gl.FLOAT,false,0,0);}
-gl.enable(gl.DEPTH_TEST);let faces=[],center=[0,0,0],height=.35;
-function draw(){if(!preview)return;const points=preview.vertices[frameIndex],v=new Float32Array(points.flat()),n=new Float32Array(v.length);
- for(const [a,b,c] of faces){const ab=points[b].map((x,k)=>x-points[a][k]),ac=points[c].map((x,k)=>x-points[a][k]);const normal=[ab[1]*ac[2]-ab[2]*ac[1],ab[2]*ac[0]-ab[0]*ac[2],ab[0]*ac[1]-ab[1]*ac[0]];for(const id of [a,b,c])for(let k=0;k<3;k++)n[id*3+k]+=normal[k];}
- canvas.width=Math.round(canvas.clientWidth*devicePixelRatio);canvas.height=Math.round(canvas.clientHeight*devicePixelRatio);gl.viewport(0,0,canvas.width,canvas.height);gl.clearColor(.12,.16,.21,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
- gl.bindBuffer(gl.ARRAY_BUFFER,position);gl.bufferData(gl.ARRAY_BUFFER,v,gl.DYNAMIC_DRAW);gl.bindBuffer(gl.ARRAY_BUFFER,normals);gl.bufferData(gl.ARRAY_BUFFER,n,gl.DYNAMIC_DRAW);gl.uniform3fv(gl.getUniformLocation(program,'center'),center);gl.uniform3fv(gl.getUniformLocation(program,'scale'),[1.8/height*canvas.height/canvas.width,1.8/height,-1]);gl.uniform1f(gl.getUniformLocation(program,'yaw'),yaw);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,elements);gl.drawElements(gl.TRIANGLES,faces.length*3,gl.UNSIGNED_SHORT,0);
+const view=meshView($('face'));
+function draw(){if(!preview)return;
+ view.draw(preview.vertices[frameIndex],yaw);
  $('frame').value=frameIndex;$('clock').textContent=preview.times[frameIndex].toFixed(3)+' s';}
 function updateProgress(){$('progress').textContent=tasks.filter(t=>t.response?.status==='accepted').length+' accepted · '+tasks.filter(t=>t.response?.status==='skipped').length+' skipped · '+tasks.length+' tasks';}
 async function loadTask(next){const version=++loadVersion;index=next;playing=false;preview=null;$('choice').value=index;$('save').disabled=true;$('error').textContent='';$('status').textContent='Loading causal prefix…';$('review').checked=false;
  const task=tasks[index];$('report').value=task.response?.text||'';$('context').textContent=task.dataset+' · '+task.split+' split · report timestamp '+task.time.toFixed(3)+' s';
- try{const data=await api('/preview/'+task.task_id);if(version!==loadVersion)return;preview=data;frameIndex=data.vertices.length-1;faces=data.faces;gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,elements);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(faces.flat()),gl.STATIC_DRAW);
- const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];for(const p of data.vertices[0])for(let k=0;k<3;k++){min[k]=Math.min(min[k],p[k]);max[k]=Math.max(max[k],p[k]);}center=min.map((x,k)=>(x+max[k])/2);height=max[1]-min[1];$('frame').max=frameIndex;$('save').disabled=false;$('status').textContent=task.response?'Saved status: '+task.response.status:'Pending review';draw();}catch(error){fail(error);}}
+ try{const data=await api('/preview/'+task.task_id);if(version!==loadVersion)return;preview=data;preview.vertices=data.vertices.map(frame=>new Float32Array(frame.flat()));frameIndex=data.vertices.length-1;view.scene(data.faces,preview.vertices[0]);
+ $('frame').max=frameIndex;$('save').disabled=false;$('status').textContent=task.response?'Saved status: '+task.response.status:'Pending review';draw();}catch(error){fail(error);}}
 function nextPending(){for(let i=1;i<=tasks.length;i++){const n=(index+i)%tasks.length;if(!tasks[n].response){loadTask(n);return;}}$('status').textContent='Every task has a saved response. You can revise any task using the selector.';}
 async function save(status){try{if(!preview)throw Error('Wait for the prefix to load.');const row=await api('/response',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_id:tasks[index].task_id,status,annotator:$('reviewer').value,text:$('report').value,reviewed_prefix:$('review').checked})});tasks[index].response=row;localStorage.setItem('face-reviewer',$('reviewer').value);updateProgress();$('error').textContent='';nextPending();}catch(error){fail(error);}}
 $('reviewer').value=localStorage.getItem('face-reviewer')||'';$('choice').onchange=()=>loadTask(Number($('choice').value));$('save').onclick=()=>save('accepted');$('skip').onclick=()=>save('skipped');$('next').onclick=nextPending;$('previous').onclick=()=>loadTask(Math.max(0,index-1));
