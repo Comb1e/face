@@ -23,7 +23,7 @@ Use unique episode IDs. A participant, source motion, or scenario family must no
 | `gain_targets` | `[T,12]` | Optional desired intent gains |
 | `trigger`, `brain_response` | `[T]` | Optional boolean event flags |
 
-Missing supervision removes its loss. Missing PCA/strain requires a calibrated FLAME rig; realized controls are replayed through tissue dynamics. Supplied PCA/strain must be regenerated after rig corrections or calibration changes. Unknown NPZ keys, including simulation metadata and vertices, are ignored.
+Missing supervision removes its loss. Missing PCA/strain requires a calibrated FLAME rig; realized controls are replayed through tissue dynamics. Training stores these replays in `.cache/replay/`, keyed by the rig, the plant/label configuration and the array file hashes, so a changed input is replayed again rather than reused. Supplied PCA/strain must be regenerated after rig corrections or calibration changes. Unknown NPZ keys, including simulation metadata and vertices, are ignored.
 
 Channels use `face.config.CONTROLS`: ARKit alphabetical order, excluding `tongueOut`. Provide a manifest `control_order` list to remap a named source order. A 100-dimensional FLAME expression vector or a mesh is not a 51-channel control vector; it needs separate fitting/retargeting before loading. Do not fabricate missing actuator commands from captured human motion.
 

@@ -78,6 +78,8 @@ class ExpressionModel(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        # Activation recomputation is a memory/speed choice, not model state.
+        self.checkpointing = True
         d = config["model"]["width"]
         self.state_stem = nn.Sequential(nn.Linear(201, d), nn.GELU(), nn.Linear(d, d))
         self.tap_adapter = nn.Sequential(nn.LayerNorm(1024), nn.Linear(1024, d))
@@ -175,7 +177,7 @@ class ExpressionModel(nn.Module):
             )
             allowed = (times[:, :, None] >= tt[:, None, 1:]) & valid[:, None, 1:]
         for block in self.blocks:
-            if self.training and torch.is_grad_enabled():
+            if self.checkpointing and self.training and torch.is_grad_enabled():
                 x = checkpoint(
                     block, x, text, causal, allowed, intent, use_reentrant=False
                 )

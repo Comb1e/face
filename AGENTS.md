@@ -16,7 +16,8 @@
 - `src/face/config.py`, `defaults.toml`, `types.py`: shared conventions, configuration, and typed state.
 - `geometry.py`, `mesh_io.py`, `dynamics.py`: trusted FLAME preparation (jaw-joint controls, arc and interaction correctives), shape round trips, and differentiable simulation.
 - `model.py`, `qwen.py`: causal expression trunk, numerical heads, real checkpoint split, and late body injection.
-- `labels.py`, `data.py`, `losses.py`, `training.py`: causal targets, episode loading, objectives, stage freezing, and resumable checkpoints.
+- `labels.py`, `data.py`, `losses.py`, `training.py`: causal targets, episode loading, per-window objectives, stage freezing, batched fitting, and resumable checkpoints.
+- `batches.py`, `training.toml`: worker episode preparation, replay store, padded window batches, and throughput/schedule settings outside the configuration hash.
 - `preparation.py`, `preparation.toml`, `retarget.py`: read-only source conversion, deterministic grouped splits, subject-neutral baselines, sparse bounded FLAME 2020-to-rig fitting, provenance, quality gates and semantic diagnostics.
 - `annotation.py`, `annotation.html`, `annotation.toml`: causal-prefix human review, local mesh previews, and provenance-checked language-target imports.
 - `scheduler.py`, `runtime.py`, `validation.py`, `cli.py`: timed brain transitions, offline closed-loop runs, checks, and commands.

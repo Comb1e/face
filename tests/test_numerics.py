@@ -13,6 +13,8 @@ from face.model import ExpressionModel
 from face.scheduler import BrainScheduler, BrainPhase
 from face.losses import masked_mean
 from face.training import ResearchSystem, save_checkpoint, load_checkpoint
+from face.training import fit, prepared_windows, window_totals
+from face.batches import collate, load_settings, prepare_dataset
 from face.data import EpisodeDataset, features_from_episode
 
 
@@ -271,3 +273,63 @@ def test_dataset_validation_and_checkpoint_round_trip(tmp_path):
     )
     with pytest.raises(ValueError, match="crosses dataset splits"):
         EpisodeDataset(manifest)
+
+
+def test_batched_windows_match_single_windows_and_padding_is_inert(tmp_path):
+
+    torch.manual_seed(2)
+    c = load_config()
+    n = 14
+    valid = np.ones(n, bool)
+    valid[5:7] = False  # Two valid runs give windows of 5 and 7 ticks.
+    arrays = {
+        "time": np.arange(n) / 60,
+        "realized": np.random.default_rng(0).uniform(0, 1, (n, 51)).astype(np.float32),
+        "pca": np.random.default_rng(1).normal(size=(n, 32)).astype(np.float32),
+        "strain": np.random.default_rng(2).normal(size=(n, 16)).astype(np.float32),
+        "valid": valid,
+    }
+    np.savez(tmp_path / "clip.npz", **arrays)
+    row = {"id": "clip", "split": "train", "arrays": "clip.npz", "text": []}
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(json.dumps(row))
+    settings = load_settings()
+    settings["throughput"].update(store=str(tmp_path / "store"), workers=0)
+    dataset = EpisodeDataset(manifest)
+    system = ResearchSystem(c).eval()
+    system.positive_weight = torch.rand(12) + 0.5
+    prepare_dataset(dataset, system, settings)
+    episode = dataset[0]
+    features = features_from_episode(episode, None, c)
+    labels = labels_for_episode(episode.arrays["realized"], c, episode.arrays["valid"])
+    stream = [w for _, _, w in prepared_windows(dataset, [0], system, True, 0)]
+    assert [(w["start"], w["length"]) for w in stream] == [(0, 5), (7, 7)]
+    with torch.no_grad():
+        single = [
+            system.loss_for_window(
+                episode, w["start"], w["start"] + w["length"], features, labels
+            )[0]
+            for w in stream
+        ]
+        batch = collate(stream, "cpu")
+        losses, _ = system.loss_for_batch(batch)
+        for row_index, expected in enumerate(single):
+            assert set(expected) == set(losses)
+            for name, value in expected.items():
+                assert torch.allclose(
+                    losses[name][0][row_index], value, rtol=1e-5, atol=1e-7
+                )
+        # Padding after the short window cannot change any loss; a real tick can.
+        totals = window_totals(losses)
+        assert (totals > 0).all()
+        batch["f"][0, 5:] = 100
+        assert torch.equal(window_totals(system.loss_for_batch(batch)[0]), totals)
+        batch["f"][0, 4] = 100
+        changed = window_totals(system.loss_for_batch(batch)[0])
+        assert changed[0] != totals[0] and changed[1] == totals[1]
+    # Two usable windows make one rescaled partial optimizer step and a checkpoint.
+    system.train()
+    records = fit(system, dataset, tmp_path / "run.pt", settings=settings)
+    assert len(records) == 1 and system.optimizer_steps == 1
+    progress = torch.load(tmp_path / "run.pt", weights_only=True)["progress"]
+    assert progress["epoch"] == 1 and progress["settings"] == settings
