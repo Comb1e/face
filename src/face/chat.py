@@ -219,6 +219,9 @@ class LiveChat:
             "turn",
             turn=self.serial,
             text=text,
+            prompt=self.tokenizer.decode(
+                ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            ),
             reused=self.turn.reused,
             prompt_tokens=len(ids),
         )
