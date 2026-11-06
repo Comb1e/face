@@ -60,8 +60,17 @@ def test_real_chat_cache_matches_recompute_across_body_and_turns(device):
 
     def prefill(ids):
         reused = cache.align(ids)
+        while cache.front_length < len(ids):
+            finish(cache.prefill_front(ids))
+        tap = cache.front_hidden
+        assert cache.cache.get_seq_length(0) == len(ids)
+        assert cache.cache.get_seq_length(6) == reused
+        if device == "cpu":
+            full = qwen.front(torch.tensor([ids], device=device))
+            torch.testing.assert_close(tap, full, atol=0.0001, rtol=0.0001)
         while len(cache.plain_ids) < len(ids):
             finish(cache.prefill(ids))
+        assert cache.front_hidden is tap
         return reused
 
     def report(ids, body, *, near_tie=False):
@@ -115,4 +124,11 @@ def test_real_chat_cache_matches_recompute_across_body_and_turns(device):
     next(pending)
     pending.close()
     assert cache.align(completed) == prefix
+    assert cache.front_length == prefix
     assert all(cache.cache.get_seq_length(i) == prefix for i in range(28))
+    pending = cache.prefill_front(second)
+    next(pending)
+    pending.close()
+    assert cache.align(completed) == prefix
+    assert cache.front_length == prefix
+    assert cache.cache.get_seq_length(0) == prefix

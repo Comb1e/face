@@ -181,6 +181,7 @@
             if (data.error) fail(Error(data.error));
         } else if (data.revision === revision) {
             if (data.kind === 'frame') {
+                if (data.keyframe && active) $('status').textContent = 'Reacting…';
                 pendingFrame = data;
                 schedulePaint();
             } else if (data.kind === 'turn') {
@@ -190,7 +191,7 @@
                     previousPrompt: $('qwen-prompt').textContent,
                 };
                 $('qwen-prompt').textContent = data.prompt;
-                $('status').textContent = 'Reacting…';
+                $('status').textContent = 'Preparing context…';
                 $('stats').textContent = '';
                 scroll();
             } else if (active?.id === data.turn && data.kind === 'token') {

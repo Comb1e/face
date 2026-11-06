@@ -120,7 +120,6 @@ class ChatWorker:
             elif data["revision"] != self.chat.revision:
                 raise ValueError("The session changed. Try again.")
             elif operation == "turn":
-                first = not self.chat.running
                 previous_turn = self.chat.turn
                 try:
                     self.chat.submit(data["text"], data["system_prompt"])
@@ -128,8 +127,6 @@ class ChatWorker:
                     if previous_turn is None:
                         self.chat.stop()
                     raise
-                if first:
-                    self.deadline = monotonic()
             elif operation == "stop":
                 self.chat.stop()
             elif operation == "reset":
@@ -175,10 +172,10 @@ class ChatWorker:
                 self.stream = self.chat = None
             chat = self.chat
             timeout = 0.1
-            if chat is not None and chat.running:
+            if chat is not None and (chat.running or chat.turn is not None):
                 try:
                     now = monotonic()
-                    if now >= self.deadline:
+                    if chat.running and now >= self.deadline:
                         lag = now - self.deadline
                         if lag > 0.1:
                             self.deadline = now
@@ -186,11 +183,14 @@ class ChatWorker:
                         chat.tick(lag * 1000)
                         overdue += 1
                     if (
-                        chat.phase is Phase.REACTING
+                        chat.phase in (Phase.PREFILLING, Phase.REACTING)
                         or monotonic() < self.deadline
                         or overdue >= 2
                     ):
+                        was_running = chat.running
                         worked = chat.language_step()
+                        if chat.running and not was_running:
+                            self.deadline = monotonic()
                         overdue = 0
                         if worked:
                             continue

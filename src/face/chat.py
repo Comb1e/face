@@ -20,6 +20,13 @@ REACTION_TICKS = 12
 FRAME_INTERVAL = 2
 
 
+def matching_prefix(previous, current):
+    for index, (old, new) in enumerate(zip(previous, current)):
+        if old != new:
+            return index
+    return min(len(previous), len(current))
+
+
 class ConversationCache:
     """The plain transcript prefix survives each temporary report suffix."""
 
@@ -27,20 +34,23 @@ class ConversationCache:
         self.qwen = qwen
         self.cache = DynamicCache(config=qwen.base.config)
         self.plain_ids = []
+        self.front_hidden = None
         self.body_size = 0
         self.generated = 0
 
+    @property
+    def front_length(self):
+        return 0 if self.front_hidden is None else self.front_hidden.shape[1]
+
     def align(self, ids):
-        common = 0
-        for old, new in zip(self.plain_ids, ids):
-            if old != new:
-                break
-            common += 1
+        # Only text present in both layer groups can survive an interrupted turn.
+        common = matching_prefix(self.plain_ids, ids)
         for i, layer in enumerate(self.cache.layers):
             remove = self.cache.get_seq_length(i) - common
             if remove:
                 layer.crop(-remove)
         del self.plain_ids[common:]
+        self.front_hidden = self.front_hidden[:, :common] if common else None
         self.body_size = self.generated = 0
         return common
 
@@ -72,13 +82,24 @@ class ConversationCache:
         tokens = torch.tensor([ids], device=self.qwen.markers.device, dtype=torch.long)
         return self.qwen.decoder.embed_tokens(tokens)
 
-    def prefill(self, ids):
-        """Append one chunk of a previously aligned plain transcript."""
-        start = len(self.plain_ids)
+    def prefill_front(self, ids):
+        """Encode one text chunk up to the shared block-6 tap."""
+        start = self.front_length
         chunk = ids[start : start + PREFILL_TOKENS]
         tap = yield from self._layers(self._embed(chunk), 0, 6, start)
+        self.front_hidden = (
+            torch.cat((self.front_hidden, tap), dim=1) if start else tap
+        )
+
+    def prefill(self, ids):
+        """Complete one plain transcript chunk using the shared tap."""
+        start = len(self.plain_ids)
+        if self.front_length == start:
+            yield from self.prefill_front(ids)
+        end = min(start + PREFILL_TOKENS, self.front_length)
+        tap = self.front_hidden[:, start:end]
         yield from self._layers(tap, 6, 28, start)
-        self.plain_ids.extend(chunk)
+        self.plain_ids.extend(ids[start:end])
 
     def inject(self, summary):
         body = self.qwen.body_tokens(summary)
@@ -96,6 +117,7 @@ class ConversationCache:
 
 class Phase(str, Enum):
     READY = "ready"
+    PREFILLING = "prefilling"
     REACTING = "reacting"
     STREAMING = "streaming"
 
@@ -106,9 +128,9 @@ class Turn:
     messages: list[dict[str, str]]
     prompt: list[int]
     reused: int
-    start_tick: int
     started: float
     previous_text: tuple
+    start_tick: int | None = None
     summary: torch.Tensor | None = None
     hidden: torch.Tensor | None = None
     tokens: list[int] = field(default_factory=list)
@@ -128,7 +150,6 @@ class LiveChat:
         self.scheduler = BrainScheduler(system.config)
         self.device = self.qwen.markers.device
         self.hz = system.config["plant"]["hz"]
-        self.text_limit = system.config["model"]["max_text_tokens"]
         self.reply_limit = min(64, system.config["model"]["max_new_tokens"])
         self.body_size = system.config["model"]["summary_tokens"] + len(
             self.qwen.markers
@@ -165,7 +186,7 @@ class LiveChat:
         self.scheduler.reset()
         self.cache = ConversationCache(self.qwen)
         self.messages = [{"role": "system", "content": ""}]
-        self.face_tokens = []
+        self.face_ids = []
         self.intent = self.target_intent = Intent.neutral(1, self.device)
         self.pending_intent = None
         self.emit("reset", metadata=self.metadata)
@@ -190,7 +211,7 @@ class LiveChat:
                 "The character profile in this message describes you.",
                 system_prompt,
                 "The user prompt describes events currently happening in the external world around you.",
-                "You need to react according to your character setting.",
+                "You need to react based on your character setting and the events happening.",
             )
             if part
         )
@@ -204,27 +225,16 @@ class LiveChat:
             raise ValueError(
                 "Conversation context is full. Shorten the prompts or start a new session."
             )
-        start_tick = self.face.plant_state.tick
-        previous = self.face_tokens, self.face.text_hidden, self.face.text_times
+        previous = self.face_ids, self.face.text_hidden, self.face.text_times
         self.serial += 1
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         self.turn = Turn(
-            self.serial, messages, ids, self.cache.align(ids), start_tick, started, previous
+            self.serial, messages, ids, self.cache.align(ids), started, previous
         )
-        delimiter = "\n" if self.face_tokens else ""
-        extra = self.tokenizer.encode(delimiter + text, add_special_tokens=False)
-        self.face_tokens = (self.face_tokens + [(i, start_tick) for i in extra])[
-            -self.text_limit :
-        ]
-        tokens, ticks = zip(*self.face_tokens)
-        tensor = torch.tensor([tokens], device=self.device, dtype=torch.long)
-        self.face.text_hidden = self.qwen.front(tensor)
-        self.face.text_times = torch.tensor([ticks], device=self.device) / self.hz
-        self.running = True
         self.pending_intent = None
         self.target_intent = Intent.neutral(1, self.device)
-        self.phase = Phase.REACTING
+        self.phase = Phase.PREFILLING
         self.emit(
             "turn",
             turn=self.serial,
@@ -236,6 +246,24 @@ class LiveChat:
             prompt_tokens=len(ids),
         )
 
+    def begin_reaction(self, turn):
+        turn.start_tick = self.face.plant_state.tick
+        # A cached representation keeps its arrival time only with the same causal prefix.
+        common = matching_prefix(self.face_ids, turn.prompt)
+        arrived = torch.full(
+            (1, len(turn.prompt) - common),
+            turn.start_tick,
+            device=self.device,
+            dtype=torch.long,
+        ) / self.hz
+        if common:
+            arrived = torch.cat((self.face.text_times[:, :common], arrived), dim=1)
+        self.face_ids = turn.prompt
+        self.face.text_times = arrived
+        self.face.text_hidden = self.cache.front_hidden
+        self.running = True
+        self.phase = Phase.REACTING
+
     def stop(self, error=None):
         if self.turn is None:
             return
@@ -245,7 +273,7 @@ class LiveChat:
         self.phase = Phase.READY
         self.revision += 1
         self.cache.align(self.render(self.messages))
-        self.face_tokens, self.face.text_hidden, self.face.text_times = (
+        self.face_ids, self.face.text_hidden, self.face.text_times = (
             turn.previous_text
         )
         self.pending_intent = None
@@ -260,11 +288,12 @@ class LiveChat:
             self.pending_intent = None
         self.intent = self.scheduler.filter_intent(self.intent, self.target_intent)
         pred, _ = self.face.predict(self.intent)
-        if turn is not None and tick == turn.start_tick + REACTION_TICKS:
+        reacting = turn is not None and turn.start_tick is not None
+        if reacting and tick == turn.start_tick + REACTION_TICKS:
             turn.summary = self.system.expression.summarize(pred.hidden)
         observation = self.face.advance(self.intent.command(pred.expression[:, -1]))
         tick += 1
-        first = turn is not None and turn.first_frame_ms is None
+        first = reacting and turn.first_frame_ms is None
         if first or tick % FRAME_INTERVAL == 0:
             vertices = observation.vertices[0].cpu().numpy().astype("<f4", copy=False)
             if first:
@@ -292,6 +321,12 @@ class LiveChat:
         turn = self.turn
         if turn is None:
             return False
+        if self.phase is Phase.PREFILLING:
+            if self.cache.front_length < len(turn.prompt):
+                yield from self.cache.prefill_front(turn.prompt)
+            else:
+                self.begin_reaction(turn)
+            return True
         if turn.commit_ids is not None:
             if len(self.cache.plain_ids) < min(CONTEXT_TOKENS, len(turn.commit_ids)):
                 yield from self.cache.prefill(turn.commit_ids[:CONTEXT_TOKENS])
