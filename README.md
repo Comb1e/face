@@ -59,6 +59,8 @@ python -m face download-reflex
 python -m face chat --reflex --rig assets/rig_v2.npz --device cuda --offline
 ```
 
+On Windows with Python 3.13 and PyTorch 2.12.0+cu132, Qwen's optional CUDA kernels were verified with `triton-windows==3.7.1.post27`, `flash-linear-attention==0.6.0`, and the [matching community causal-conv1d wheel](https://huggingface.co/Wildminder/AI-windows-whl/blob/7aac99465117f28ed7ff5c22fc1b678770f9bbd6/causal_conv1d/causal_conv1d-1.6.2.post1%2Bd20260509.cu132torch2.12.0cxx11abi1-cp313-cp313-win_amd64.whl). Install them with the project interpreter. Triton compiles kernels on first use.
+
 Open [http://127.0.0.1:8766](http://127.0.0.1:8766). Fill in **Character**, **Experience**, and **Hobbies**, then describe an external event. **Compare felt and shown** displays both simulations. **Full Qwen prompt** shows the cached text. The current face feedback and internal deliberation are transient. **New session** clears the conversation and simulator state and retains the profile fields.
 
 Add `--checkpoint runs/reflex-c.pt` to load trained v2 weights. Fresh runs are flagged as untrained in the browser. The v2 controller starts from scratch and has its own checkpoint format. See [v2 episode format and training commands](EPISODES.md#reflexregulation-v2).

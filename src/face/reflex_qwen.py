@@ -1,7 +1,9 @@
 """Pinned text-only Qwen3.5 with forkable hybrid text-prefix state."""
 
 from copy import copy
+from functools import cache, wraps
 import hashlib
+from inspect import signature, unwrap
 
 import torch
 from torch import nn
@@ -17,12 +19,40 @@ TAPS = (6, 14)
 CHUNK = 64
 
 
+@cache
+def _enable_cpu_kernels():
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+
+    def dispatch(kernel):
+        reference = unwrap(kernel)
+        input_name = next(iter(signature(reference).parameters))
+
+        @wraps(kernel)
+        def call(*args, **kwargs):
+            inputs = args[0] if args else kwargs[input_name]
+            implementation = reference if inputs.device.type == "cpu" else kernel
+            return implementation(*args, **kwargs)
+
+        return call
+
+    # Transformers 5.22 selects these optional GPU kernels at import time.
+    for name in (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+    ):
+        setattr(modeling_qwen3_5, name, dispatch(getattr(modeling_qwen3_5, name)))
+
+
 class ReflexQwen(nn.Module):
     def __init__(self, device="cuda", *, offline=False):
         super().__init__()
         from transformers import AutoConfig, AutoTokenizer, BitsAndBytesConfig
         from transformers import Qwen3_5ForCausalLM
 
+        if torch.device(device).type == "cpu":
+            _enable_cpu_kernels()
         self.tokenizer = AutoTokenizer.from_pretrained(
             MODEL, revision=REVISION, local_files_only=offline
         )
@@ -119,6 +149,8 @@ class ReflexQwen(nn.Module):
     def layers(self, hidden, start, end, offset, cache=None):
         from transformers.masking_utils import create_causal_mask
 
+        if hidden.device.type == "cpu":
+            _enable_cpu_kernels()
         hidden = hidden.to(self.decoder.embed_tokens.weight.dtype)
         positions = torch.arange(
             offset, offset + hidden.shape[1], device=hidden.device
