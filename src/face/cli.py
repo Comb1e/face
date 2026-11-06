@@ -221,6 +221,9 @@ def main(argv=None):
         p.add_argument("--checkpoint", required=name != "train")
         if name in ("train", "evaluate"):
             p.add_argument("--manifest", required=True)
+            p.add_argument(
+                "--settings", help="Throughput/schedule TOML overrides (training.toml)"
+            )
             p.add_argument("--split", default="train" if name == "train" else "test")
         if name == "train":
             p.add_argument(
@@ -396,6 +399,7 @@ def main(argv=None):
                 initialize_stage,
                 fit,
             )
+            from .batches import load_settings
             from .data import EpisodeDataset
 
             seed_everything(config["training"]["seed"])
@@ -436,6 +440,7 @@ def main(argv=None):
                     epochs=args.epochs,
                     max_steps=args.max_steps,
                     resume=args.resume,
+                    settings=load_settings(args.settings),
                 )
                 emit(
                     {
@@ -450,7 +455,13 @@ def main(argv=None):
                 if args.command == "evaluate":
                     from .validation import evaluate
 
-                    emit(evaluate(system, EpisodeDataset(args.manifest, args.split)))
+                    emit(
+                        evaluate(
+                            system,
+                            EpisodeDataset(args.manifest, args.split),
+                            load_settings(args.settings),
+                        )
+                    )
                 else:
                     from .runtime import ClosedLoopRuntime
 

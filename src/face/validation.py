@@ -112,54 +112,69 @@ def validate_rig(path, config):
     }
 
 
-def evaluate(system, dataset):
-    from .data import features_from_episode
-    from .labels import labels_for_episode
-    from .training import windows
+def evaluate(system, dataset, settings=None):
+    """Window-mean losses and causal-label metrics, in padded no-grad batches."""
+    from .batches import collate, load_settings, prepare_dataset
+    from .training import apply_settings, prepared_windows
 
+    settings = settings or load_settings()
     device = next(system.expression.parameters()).device
-    sums = {}
-    counts = {}
+    apply_settings(system, settings)
+    prepare_dataset(dataset, system, settings)
+    sums, counts = {}, {}
     tp = torch.zeros(12, device=device)
     fp = tp.clone()
     fn = tp.clone()
     stage_correct = stage_count = 0
     system.eval()
+
+    def run(batch_windows):
+        nonlocal stage_correct, stage_count, tp, fp, fn
+        batch = collate(batch_windows, device)
+        losses, pred = system.loss_for_batch(batch)
+        usable = batch["usable"]
+        for name, (value, present) in losses.items():
+            present = present & usable
+            sums[name] = sums.get(name, 0) + float(torch.where(present, value, 0).sum())
+            counts[name] = counts.get(name, 0) + int(present.sum())
+        # Padded ticks have no known fields, so they never count.
+        fields = batch["state_valid"]
+        known, stage_known = fields[..., 12:24], fields[..., 0]
+        target = batch["state"]
+        predicted = pred.state.float()
+        flags = predicted[..., 12:24] >= 0.5
+        true = target[..., 12:24] >= 0.5
+        tp += (flags & true & known).sum((0, 1))
+        fp += (flags & ~true & known).sum((0, 1))
+        fn += (~flags & true & known).sum((0, 1))
+        stage_correct += int(
+            (
+                (predicted[..., :4].argmax(-1) == target[..., :4].argmax(-1))
+                & stage_known
+            ).sum()
+        )
+        stage_count += int(stage_known.sum())
+
+    pending = []
+    size = settings["throughput"]["eval_windows"]
     with torch.no_grad():
-        for episode in dataset:
-            features = features_from_episode(
-                episode, system.plant.geometry, system.config
-            )
-            labels = labels_for_episode(
-                episode.arrays["realized"], system.config, episode.arrays["valid"]
-            )
-            for start, end in windows(episode, system.config, system.mode):
-                losses, pred = system.loss_for_window(
-                    episode, start, end, features, labels
-                )
-                for name, value in losses.items():
-                    sums[name] = sums.get(name, 0) + float(value)
-                    counts[name] = counts.get(name, 0) + 1
-                fields = labels["state_valid"][start:end].to(device)
-                known, stage_known = fields[:, 12:24], fields[:, 0]
-                target = labels["state"][start:end].to(device)
-                predicted = pred.state[0]
-                flags = predicted[:, 12:24] >= 0.5
-                true = target[:, 12:24] >= 0.5
-                tp += (flags & true & known).sum(0)
-                fp += (flags & ~true & known).sum(0)
-                fn += (~flags & true & known).sum(0)
-                stage_correct += int(
-                    (
-                        (predicted[:, :4].argmax(-1) == target[:, :4].argmax(-1))
-                        & stage_known
-                    ).sum()
-                )
-                stage_count += int(stage_known.sum())
+        for _, _, window in prepared_windows(
+            dataset,
+            range(len(dataset)),
+            system,
+            True,
+            settings["throughput"]["workers"],
+        ):
+            pending.append(window)
+            if len(pending) == size:
+                run(pending)
+                pending = []
+        if pending:
+            run(pending)
     return {
         **system.run_metadata(),
         "episodes": len(dataset),
-        "losses": {k: sums[k] / counts[k] for k in sums},
+        "losses": {k: sums[k] / counts[k] for k in sums if counts[k]},
         "group_macro_f1": float((2 * tp / (2 * tp + fp + fn).clamp_min(1)).mean()),
         "stage_accuracy": stage_correct / max(stage_count, 1),
     }

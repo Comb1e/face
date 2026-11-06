@@ -39,15 +39,19 @@ class EpisodeDataset(Dataset):
             if any(len(s) > 1 for s in groups.values()):
                 raise ValueError(f"{key} crosses dataset splits")
         self.rows = [r for r in rows if split is None or r["split"] == split]
-        self.fingerprint = fingerprint(
-            {
-                "rows": rows,
-                "arrays": {
-                    row["arrays"]: file_fingerprint(self.path.parent / row["arrays"])
-                    for row in rows
-                },
-            }
-        )
+        self.array_hashes = {
+            row["arrays"]: file_fingerprint(self.path.parent / row["arrays"])
+            for row in rows
+        }
+        self.fingerprint = fingerprint({"rows": rows, "arrays": self.array_hashes})
+        self.store = None
+
+    def entry_key(self, row):
+        return self.array_hashes[row["arrays"]]
+
+    def attach_store(self, store):
+        """Episodes then carry stored replay features and stage tracks when present."""
+        self.store = store
 
     def __len__(self):
         return len(self.rows)
@@ -140,7 +144,10 @@ class EpisodeDataset(Dataset):
                 raise ValueError(
                     "Self-report timestamp falls in an invalid observation gap"
                 )
-        return Episode(row["id"], row["split"], arrays, text, reports, row)
+        derived = {}
+        if self.store is not None:
+            derived = self.store.get(self.entry_key(row), n) or {}
+        return Episode(row["id"], row["split"], arrays, text, reports, row, derived)
 
 
 class TextFeatureCache:
@@ -176,18 +183,34 @@ class TextFeatureCache:
 
 def replay_vertices(realized, valid, rig, config):
     """Causal realized-control replay shared by features and annotation previews."""
+    for vertices in replay_batch(realized[None], valid[None], rig, config):
+        yield vertices
+
+
+def replay_batch(realized, valid, rig, config):
+    """Replay [B,T,51] trajectories together; yields [B,5023,3] per tick.
+
+    Each row's tissue state restarts after its own invalid frames.
+    """
     from .dynamics import oscillator_step
     from .types import OscillatorState
 
-    z = rig.neutral.new_zeros(1, *rig.neutral.shape)
+    device = rig.neutral.device
+    realized, valid = realized.to(device), valid.to(device).bool()
+    z = rig.neutral.new_zeros(len(realized), *rig.neutral.shape)
     state = OscillatorState(z, z.clone())
-    freq = torch.tensor(
-        config["plant"]["patch_frequency_hz"], device=rig.neutral.device
-    )[rig.patch_ids.clamp_min(0)]
-    for t, frame in enumerate(realized):
-        if t and not valid[t - 1]:
-            state = OscillatorState(z, z.clone())
-        blend = rig.blend(frame[None].to(rig.neutral.device))
+    freq = torch.tensor(config["plant"]["patch_frequency_hz"], device=device)[
+        rig.patch_ids.clamp_min(0)
+    ]
+    skin = (rig.patch_ids >= 0)[None, :, None]
+    for t in range(realized.shape[1]):
+        if t:
+            keep = valid[:, t - 1, None, None]
+            state = OscillatorState(
+                torch.where(keep, state.position, 0),
+                torch.where(keep, state.velocity, 0),
+            )
+        blend = rig.blend(realized[:, t])
         state = oscillator_step(
             state,
             blend - rig.neutral,
@@ -195,40 +218,60 @@ def replay_vertices(realized, valid, rig, config):
             config["plant"]["patch_damping"],
             1 / 60,
         )
-        yield rig.neutral + torch.where(
-            (rig.patch_ids >= 0)[None, :, None], state.position, blend - rig.neutral
-        )
+        yield rig.neutral + torch.where(skin, state.position, blend - rig.neutral)
 
 
-def features_from_episode(episode, rig, config):
-    """Missing geometry/commands remain explicit; callers mask unsupported losses."""
+def replay_features(realized, valid, rig, config, chunk=64):
+    """Batched PCA/strain of replayed [B,T,51] trajectories: [B,T,32], [B,T,16]."""
+    b = len(realized)
+    pca, strain, pending = [], [], []
+
+    def flush():
+        p, s = rig.features(torch.stack(pending, 1).flatten(0, 1))
+        pca.append(p.reshape(b, -1, p.shape[-1]))
+        strain.append(s.reshape(b, -1, s.shape[-1]))
+        pending.clear()
+
+    for vertices in replay_batch(realized, valid, rig, config):
+        pending.append(vertices)
+        if len(pending) == chunk:
+            flush()
+    if pending:
+        flush()
+    return torch.cat(pca, 1), torch.cat(strain, 1)
+
+
+def check_episode_rig(episode, rig_hash):
     retarget_rig = episode.metadata.get("retarget_rig_sha256")
-    if retarget_rig and rig is not None and retarget_rig != rig.rig_hash:
+    if retarget_rig and rig_hash is not None and retarget_rig != rig_hash:
         raise ValueError(
             "Retargeted episode rig changed; rerun face prepare-data with the corrected/calibrated rig"
         )
     report_rig = episode.metadata.get("self_report_rig_sha256")
-    if report_rig and rig is not None and report_rig != rig.rig_hash:
+    if report_rig and rig_hash is not None and report_rig != rig_hash:
         raise ValueError(
             "Self-report preview rig changed; re-review the observer labels"
         )
+
+
+def features_from_episode(episode, rig, config):
+    """Missing geometry/commands remain explicit; callers mask unsupported losses.
+
+    Replay features come from the arrays, then a rig-keyed replay store, then a
+    fresh replay through ``rig``.
+    """
+    check_episode_rig(episode, rig.rig_hash if rig is not None else None)
     a = episode.arrays
     realized = a["realized"]
     observed = a.get("observed", realized)
     if "pca" in a and "strain" in a:
         pca, strain = a["pca"].float(), a["strain"].float()
+    elif "pca" in episode.derived:
+        pca, strain = episode.derived["pca"], episode.derived["strain"]
     elif rig is not None:
         # Replay realized trajectories through tissue dynamics, never actuator commands.
-        ps = []
-        ss = []
-        for v in replay_vertices(realized, a["valid"], rig, config):
-            p, s = rig.features(v)
-            ps.append(p[0])
-            ss.append(s[0])
-        pca, strain = (
-            torch.stack(ps).to(realized.device),
-            torch.stack(ss).to(realized.device),
-        )
+        pca, strain = replay_features(realized[None], a["valid"][None], rig, config)
+        pca, strain = pca[0].to(realized.device), strain[0].to(realized.device)
     else:
         raise ValueError("Episode requires PCA/strain arrays or a calibrated FLAME rig")
     velocity = torch.cat(

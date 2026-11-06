@@ -1,0 +1,23 @@
+# Throughput and scheduling settings. They never change the model, labels,
+# losses or optimizer hyperparameters, so they stay out of the configuration
+# hash that checkpoints and labeling queues verify. Each run records them.
+
+[throughput]
+# Content-addressed replayed PCA/strain and stage tracks, keyed by rig,
+# plant/label configuration and episode-array hashes (about 200 bytes/frame).
+store = ".cache/replay"
+# Episodes replayed together while filling the store.
+store_episodes = 256
+# CPU processes preparing episodes, labels and windows during training.
+workers = 6
+# Windows per no-grad evaluation forward pass.
+eval_windows = 64
+# Activation recomputation trades speed for memory; 8 GB fits without it.
+trunk_checkpointing = false
+brain_checkpointing = true
+
+[schedule]
+# Seeded per-epoch episode order; false keeps manifest order.
+shuffle = true
+checkpoint_minutes = 10
+log_seconds = 60

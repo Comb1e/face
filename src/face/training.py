@@ -1,36 +1,37 @@
 """Five explicit training modes. Importing or checking the package never trains it."""
 
 from __future__ import annotations
-from enum import Enum
 from pathlib import Path
+import json
 import random
+import sys
+import time as clock
 import numpy as np
 import torch
 from torch import nn
+from .batches import (
+    CONTROL_MODES,
+    INTENT_MODES,
+    LABEL_KEYS,
+    REPORT_MODES,
+    SENSING_MODES,
+    collate,
+    load_settings,
+    prepare_dataset,
+    prepare_window,
+    text_at,
+    window_stream,
+    windows,
+)
 from .config import fingerprint
 from .data import features_from_episode
 from .dynamics import ActuationPlant
-from .types import Intent, OscillatorState
+from .types import Intent, OscillatorState, TrainMode
 from .model import ExpressionModel
 from .labels import labels_for_episode
 from .losses import sensing_losses, trajectory_loss, intent_priors, masked_mean
 
-
-class TrainMode(str, Enum):
-    SENSING = "sensing"
-    CONTROL = "control"
-    ALIGNMENT = "alignment"
-    REGULATION = "regulation"
-    JOINT = "joint"
-
-
-def text_at(episode, time):
-    text = ""
-    for event in episode.text:
-        if event["time"] > time:
-            break
-        text = event["text"] if event.get("revision", False) else text + event["text"]
-    return text
+__all__ = ["TrainMode", "text_at", "windows"]
 
 
 def seed_everything(seed):
@@ -43,6 +44,11 @@ def seed_everything(seed):
 
 def gradient_scale(value, scale):
     return value.detach() + (value - value.detach()) * scale
+
+
+def window_totals(losses):
+    """Per-window [B] sums of the loss terms each window actually has."""
+    return sum(torch.where(present, value, 0) for value, present in losses.values())
 
 
 class ResearchSystem(nn.Module):
@@ -108,70 +114,80 @@ class ResearchSystem(nn.Module):
             tokens["input_ids"], tokens.get("attention_mask"), cached=not chat
         )
 
+    def batch_context(self, texts):
+        """Right-padded text streams [B,L,1024] and their [B,L] validity."""
+        if self.qwen is None:
+            raise RuntimeError(
+                "This training mode requires the real Qwen/Qwen3-0.6B checkpoint"
+            )
+        tokens = self.qwen.tokenize(texts, padding_side="right")
+        mask = tokens["attention_mask"]
+        # Batches are not cached: the cache key covers the whole padded batch.
+        return self.qwen.front(tokens["input_ids"], mask), mask.bool()
+
     def loss_for_window(self, episode, start, end, features=None, all_labels=None):
+        """One window through the batched path; ({}, prediction) when unsupervised."""
         device = next(self.expression.parameters()).device
-        a = {k: v.to(device) for k, v in episode.arrays.items()}
         if features is None:
             with torch.no_grad():
                 features = features_from_episode(
                     episode, self.plant.geometry, self.config
                 )
-        f = features[start:end].to(device).float()[None]
-        if len(f[0]) == 0:
-            raise ValueError("Empty training window")
-        valid = a["valid"][start:end]
-        time = a["time"][start:end].float()[None]
-        text = text_at(episode, float(a["time"][start]))
-        tokens, hidden = (
-            (None, None) if self.mode == TrainMode.SENSING else self.context(text)
-        )
-        neutral = self.expression(f, hidden, times=time)
-        losses = {}
-        if self.mode in (TrainMode.SENSING, TrainMode.JOINT):
-            labels = all_labels or labels_for_episode(
+        labels = all_labels
+        if labels is None and self.mode in SENSING_MODES:
+            labels = labels_for_episode(
                 episode.arrays["realized"], self.config, episode.arrays["valid"]
             )
-            sliced = {k: v[start:end][None].to(device) for k, v in labels.items()}
-            target = f.new_zeros(1, end - start, 99)
-            next_valid = torch.zeros(1, end - start, device=device, dtype=torch.bool)
-            last = min(end, len(features) - 1)
-            if last > start:
-                target[0, : last - start] = torch.cat(
-                    (
-                        a["realized"][start + 1 : last + 1],
-                        features[start + 1 : last + 1, 153:].to(device),
-                    ),
-                    -1,
-                )
-                next_valid[0, : last - start] = (
-                    a["valid"][start:last] & a["valid"][start + 1 : last + 1]
-                )
-            losses.update(
-                sensing_losses(
-                    neutral,
-                    sliced,
-                    target,
-                    next_valid,
-                    self.config,
-                    getattr(self, "positive_weight", None),
-                )
+        if labels is not None:
+            labels = {k: v.cpu() for k, v in labels.items()}
+        w = prepare_window(
+            episode, features.detach().cpu(), labels, start, end, self.mode, self.config
+        )
+        losses, prediction = self.loss_for_batch(collate([w], device))
+        if not w["usable"]:
+            return {}, prediction
+        return {k: v[0] for k, (v, present) in losses.items() if present[0]}, prediction
+
+    def loss_for_batch(self, batch):
+        """Per-window losses {name: ([B] values, [B] presence)} from one padded pass.
+
+        Each window's terms equal those of single-window training; padded ticks
+        carry no supervision because every target mask is False there.
+        """
+        m = self.mode
+        f, time, valid = batch["f"], batch["time"], batch["valid"]
+        b, n = valid.shape
+        device = f.device
+        everyone = torch.ones(b, dtype=torch.bool, device=device)
+        hidden = text_valid = None
+        if m != TrainMode.SENSING:
+            hidden, text_valid = self.batch_context(batch["texts"])
+        neutral = self.expression(f, hidden, times=time, text_valid=text_valid)
+        losses = {}
+        if m in SENSING_MODES:
+            terms = sensing_losses(
+                neutral,
+                {k: batch[k] for k in LABEL_KEYS},
+                batch["next_target"],
+                batch["next_valid"],
+                self.config,
+                getattr(self, "positive_weight", None),
+                per_row=True,
             )
+            losses.update({k: (v, everyone) for k, v in terms.items()})
         prediction = neutral
-        intent = None
-        if self.mode in (TrainMode.REGULATION, TrainMode.JOINT):
+        if m in INTENT_MODES:
             if self.qwen is None:
                 raise RuntimeError("Regulation requires real Qwen")
             # A request sees only observations available at its request tick.
             summary = self.expression.summarize(neutral.hidden[:, :1])
-            prompt = self.qwen.tokenize(text, chat=True)
-            brain, index = self.qwen.body_forward(prompt["input_ids"], summary)
+            prompt = self.qwen.tokenize(batch["texts"], chat=True, padding_side="left")
+            brain, index = self.qwen.body_forward(
+                prompt["input_ids"], summary, attention_mask=prompt["attention_mask"]
+            )
             intent = self.expression.decode_intent(brain[:, index])
-            delay = round(self.config["runtime"]["brain_delay"] * 60)
-            if "brain_response" in a:
-                responses = torch.nonzero(a["brain_response"][start:end]).flatten()
-                if len(responses):
-                    delay = int(responses[0])
-            t = torch.arange(end - start, device=device)
+            t = torch.arange(n, device=device)[None]
+            delay = batch["delay"][:, None]
             alpha = torch.where(
                 t >= delay,
                 1
@@ -179,104 +195,74 @@ class ResearchSystem(nn.Module):
                     -(t - delay + 1) / (60 * self.config["runtime"]["intent_tau"])
                 ),
                 0.0,
-            )[None, :, None]
+            )[..., None]
             profile = Intent(
                 intent.z[:, None] * alpha,
                 1 + (intent.language[:, None] - 1) * alpha,
                 1 + (intent.gains[:, None] - 1) * alpha,
             )
-            prediction = self.expression(f, hidden, times=time, intent=profile)
-            commands = profile.command(prediction.expression)[0]
-            losses["intent_prior"] = intent_priors(intent, self.config)
-            if "gain_targets" in a:
-                losses["gain_profile"] = masked_mean(
-                    (profile.gains[0] - a["gain_targets"][start:end]).square(),
-                    valid & a.get("gain_valid", a["valid"])[start:end].bool(),
+            prediction = self.expression(
+                f, hidden, times=time, intent=profile, text_valid=text_valid
+            )
+            commands = profile.command(prediction.expression)
+            losses["intent_prior"] = (
+                intent_priors(intent, self.config, per_row=True),
+                everyone,
+            )
+            if "gain_targets" in batch:
+                losses["gain_profile"] = (
+                    masked_mean(
+                        (profile.gains - batch["gain_targets"]).square(),
+                        batch["gain_mask"],
+                        per_row=True,
+                    ),
+                    batch["has_gain"],
                 )
         else:
-            commands = prediction.expression[0]
-        if self.mode in (TrainMode.CONTROL, TrainMode.REGULATION, TrainMode.JOINT):
-            target = a.get("display_targets")
-            if target is not None:
-                state = OscillatorState(
-                    a["realized"][start : start + 1], f[0, :1, 51:102].detach()
-                )
-                realized = []
-                for tick, command in enumerate(commands):
-                    if tick and not valid[tick - 1]:
-                        state = OscillatorState(
-                            a["realized"][start + tick : start + tick + 1],
-                            torch.zeros_like(state.velocity),
-                        )
-                    state = self.plant.actuator_step_only(command[None], state)
-                    realized.append(state.position[0])
-                realized = torch.stack(realized)
-                regulation = self.mode in (TrainMode.REGULATION, TrainMode.JOINT)
-                # command at t advances the plant to t+1. Never compare it to t.
-                display = target.new_zeros(end - start, 51)
-                reg_valid = torch.zeros(end - start, device=device, dtype=torch.bool)
-                available = min(end, len(target) - 1) - start
-                if available > 0:
-                    display[:available] = target[start + 1 : start + 1 + available]
-                    display_valid = a.get("display_valid", a["valid"])
-                    reg_valid[:available] = (
-                        valid[:available]
-                        & a["valid"][start + 1 : start + 1 + available]
-                        & display_valid[start + 1 : start + 1 + available].bool()
+            commands = prediction.expression
+        if m in CONTROL_MODES and "display" in batch:
+            start = batch["realized"]
+            state = OscillatorState(start[:, 0], batch["velocity"].detach())
+            realized = []
+            for tick in range(n):
+                if tick:
+                    # Each window's actuator restarts from data after an invalid tick.
+                    restart = ~valid[:, tick - 1, None]
+                    state = OscillatorState(
+                        torch.where(restart, start[:, tick], state.position),
+                        torch.where(restart, 0, state.velocity),
                     )
-                if regulation:
-                    # Exactly the two seconds following a brain response are supervised.
-                    reg_valid[:delay] = False
-                    reg_valid[delay + self.config["training"]["regulation_ticks"] :] = (
-                        False
-                    )
-                trigger = a.get("trigger")
-                if reg_valid.any():
-                    losses["regulation" if regulation else "expression"] = (
-                        trajectory_loss(
-                            realized,
-                            display,
-                            reg_valid,
-                            self.config,
-                            trigger=trigger[start:end] if trigger is not None else None,
-                            regulation=regulation,
-                        )
-                    )
-        if self.mode in (TrainMode.ALIGNMENT, TrainMode.JOINT):
-            reports = [
-                r
-                for r in episode.self_reports
-                if float(a["time"][start]) <= r["time"] <= float(a["time"][end - 1])
-            ]
-            if reports:
-                if self.qwen is None:
-                    raise RuntimeError("Alignment requires real Qwen")
+                state = self.plant.actuator_step_only(commands[:, tick], state)
+                realized.append(state.position)
+            realized = torch.stack(realized, 1)
+            regulation = m in INTENT_MODES
+            reg_valid = batch["reg_valid"]
+            losses["regulation" if regulation else "expression"] = (
+                trajectory_loss(
+                    realized,
+                    batch["display"],
+                    reg_valid,
+                    self.config,
+                    trigger=batch.get("trigger"),
+                    regulation=regulation,
+                ),
+                batch["has_display"] & reg_valid.any(1),
+            )
+        if m in REPORT_MODES and batch["report_count"]:
+            if self.qwen is None:
+                raise RuntimeError("Alignment requires real Qwen")
+            values, present = [], []
+            for row, reports in enumerate(batch["reports"]):
                 terms = []
-                for report in reports:
-                    tick = (
-                        int(
-                            torch.searchsorted(
-                                a["time"],
-                                torch.tensor(
-                                    report["time"], device=device, dtype=a["time"].dtype
-                                ),
-                                right=True,
-                            )
-                        )
-                        - start
-                    )
-                    if tick <= 0:
-                        continue
+                for tick, prompt_text, report in reports:
                     causal_hidden = gradient_scale(
-                        neutral.hidden[:, :tick],
+                        neutral.hidden[row : row + 1, :tick],
                         self.config["training"]["language_gradient_scale"],
                     )
                     summary = self.expression.summarize(causal_hidden)
-                    prompt = self.qwen.tokenize(
-                        text_at(episode, report["time"]), chat=True
-                    )
+                    prompt = self.qwen.tokenize(prompt_text, chat=True)
                     ids = self.qwen.tokenizer(
-                        report["text"] + self.qwen.tokenizer.eos_token,
+                        report + self.qwen.tokenizer.eos_token,
                         return_tensors="pt",
                         add_special_tokens=False,
                         truncation=True,
@@ -285,14 +271,12 @@ class ResearchSystem(nn.Module):
                     terms.append(
                         self.qwen.language_loss(prompt["input_ids"], summary, ids)
                     )
-                if terms:
-                    losses["language"] = torch.stack(terms).mean()
-        if self.mode == TrainMode.ALIGNMENT and "language" not in losses:
-            return {}, neutral
-        if self.mode == TrainMode.CONTROL and "expression" not in losses:
-            return {}, prediction
-        if self.mode == TrainMode.REGULATION and "regulation" not in losses:
-            return {}, prediction
+                values.append(torch.stack(terms).mean() if terms else f.new_zeros(()))
+                present.append(bool(terms))
+            losses["language"] = (
+                torch.stack(values),
+                torch.tensor(present, device=device),
+            )
         return losses, prediction
 
     def trainable_state(self):
@@ -509,41 +493,76 @@ def calibrate_language_projector(system, dataset, token_budget=10000):
     return tokens
 
 
-def windows(episode, config, mode):
-    n = len(episode.arrays["time"])
-    size = config["model"]["window"]
-    if mode in (TrainMode.REGULATION, TrainMode.JOINT):
-        size = config["training"]["regulation_ticks"] + round(
-            config["runtime"]["brain_delay"] * 60
+def apply_settings(system, settings):
+    """Recomputation flags change speed and memory only, never results."""
+    t = settings["throughput"]
+    system.expression.checkpointing = t["trunk_checkpointing"]
+    if system.qwen is not None:
+        system.qwen.checkpoint_brain = t["brain_checkpointing"]
+
+
+def stderr_log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def epoch_order(n, seed, epoch, shuffle):
+    if not shuffle:
+        return list(range(n))
+    generator = torch.Generator().manual_seed(seed * 1000003 + epoch)
+    return torch.randperm(n, generator=generator).tolist()
+
+
+def prepared_windows(dataset, order, system, labels_needed, workers):
+    """(k, window index, prepared window) for every window of ``order[k]``."""
+    rig = system.plant.geometry
+    for k, index, (episode, features, labels, start, end) in window_stream(
+        dataset,
+        order,
+        system.config,
+        system.mode,
+        rig.rig_hash if rig is not None else None,
+        labels_needed,
+        workers,
+    ):
+        yield (
+            k,
+            index,
+            prepare_window(
+                episode, features, labels, start, end, system.mode, system.config
+            ),
         )
-    # No window receives text which arrived after its first tick.
-    boundaries = {0, n}
-    time = episode.arrays["time"]
-    for e in episode.text:
-        boundaries.add(min(n, int(torch.searchsorted(time, torch.tensor(e["time"])))))
-    valid = episode.arrays["valid"]
-    for i in range(1, n):
-        if valid[i] != valid[i - 1]:
-            boundaries.add(i)
-    boundaries = sorted(boundaries)
-    for begin, end in zip(boundaries, boundaries[1:]):
-        if not valid[begin]:
-            continue
-        for start in range(begin, end, size):
-            yield start, min(start + size, end)
 
 
-def fit(system, dataset, out, *, epochs=1, max_steps=None, resume=None):
+def fit(
+    system,
+    dataset,
+    out,
+    *,
+    epochs=1,
+    max_steps=None,
+    resume=None,
+    settings=None,
+    log=stderr_log,
+):
+    """One optimizer step per ``accumulation`` usable windows, as one padded batch.
+
+    The step loss is the mean of per-window losses, exactly the accumulated
+    single-window objective; a final partial step averages its own windows.
+    """
     config = system.config
     mode = system.mode
+    settings = settings or load_settings()
     if len(dataset) == 0:
         raise ValueError("No episodes in the requested split")
     if config["training"]["microbatch"] != 1:
         raise ValueError("V1 supports microbatch=1; use gradient accumulation")
+    device = next(system.parameters()).device
+    parameters = [p for p in system.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        [p for p in system.parameters() if p.requires_grad],
+        parameters,
         lr=config["training"]["lr"],
         weight_decay=config["training"]["weight_decay"],
+        fused=device.type == "cuda",
     )
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.0)
     progress = {"epoch": 0, "episode": 0, "window": 0}
@@ -564,106 +583,132 @@ def fit(system, dataset, out, *, epochs=1, max_steps=None, resume=None):
             max_steps is not None and system.optimizer_steps >= max_steps
         ):
             return []
+    apply_settings(system, settings)
+    store = prepare_dataset(dataset, system, settings, log)
     if (
-        mode in (TrainMode.ALIGNMENT, TrainMode.REGULATION, TrainMode.JOINT)
+        mode in REPORT_MODES + INTENT_MODES
         and not system.expression.projector_calibrated
     ):
         calibrate_language_projector(system, dataset)
-    positives = torch.zeros(12)
-    count = torch.zeros(12)
-    for episode in dataset:
-        labels = labels_for_episode(
-            episode.arrays["realized"], config, episode.arrays["valid"]
-        )
-        known = labels["state_valid"][:, 12:24]
-        positives += (labels["state"][:, 12:24] * known).sum(0)
-        count += known.sum(0)
-    probability = (positives / count.clamp_min(1)).clamp_min(1e-6)
-    system.positive_weight = (
-        ((1 - probability) / probability)
-        .clamp_max(10)
-        .to(next(system.parameters()).device)
-    )
+    positives, count = store.flag_rates(dataset)
+    probability = (positives.float() / count.float().clamp_min(1)).clamp_min(1e-6)
+    system.positive_weight = ((1 - probability) / probability).clamp_max(10).to(device)
     system.train()
     optimizer.zero_grad(set_to_none=True)
-    pending = 0
-    records = []
     accum = config["training"]["accumulation"]
+    schedule = settings["schedule"]
+    metrics = Path(out).with_suffix(".metrics.jsonl")
+    records = []
+    saved_at = reported_at = clock.monotonic()
+    window_count = 0
+    interval = {}
 
-    def update():
-        nonlocal pending
-        if pending < accum:
-            for param in system.parameters():
-                if param.grad is not None:
-                    param.grad.mul_(accum / pending)
-        torch.nn.utils.clip_grad_norm_(
-            [p for p in system.parameters() if p.requires_grad],
-            config["training"]["clip_grad"],
+    def checkpoint():
+        nonlocal saved_at
+        save_checkpoint(
+            out,
+            system,
+            optimizer,
+            scheduler=scheduler,
+            progress={**progress, "settings": settings},
+            dataset_hash=dataset.fingerprint,
         )
+        saved_at = clock.monotonic()
+
+    def report(force=False):
+        nonlocal reported_at, window_count
+        now = clock.monotonic()
+        if not interval or (not force and now - reported_at < schedule["log_seconds"]):
+            return
+        line = {
+            "step": system.optimizer_steps,
+            "epoch": progress["epoch"],
+            "episode": progress["episode"],
+            "windows_per_second": window_count / max(now - reported_at, 1e-9),
+            "losses": {k: s / n for k, (s, n) in interval.items()},
+        }
+        metrics.parent.mkdir(parents=True, exist_ok=True)
+        with metrics.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(line) + "\n")
+        log(json.dumps(line))
+        interval.clear()
+        reported_at, window_count = now, 0
+
+    def step(batch_windows):
+        nonlocal window_count
+        losses, _ = system.loss_for_batch(collate(batch_windows, device))
+        totals = window_totals(losses)
+        (totals.sum() / len(batch_windows)).backward()
+        names = list(losses)
+        # One host read per step: finiteness, per-term sums and window counts.
+        summary = torch.stack(
+            [torch.isfinite(totals).all().float()]
+            + [torch.where(p, v.detach(), 0).sum().float() for v, p in losses.values()]
+            + [p.sum().float() for _, p in losses.values()]
+        ).tolist()
+        if not summary[0]:
+            finite = torch.isfinite(totals).tolist()
+            bad = [w["id"] for w, ok in zip(batch_windows, finite) if not ok]
+            raise FloatingPointError(f"Non-finite loss in {bad}")
+        torch.nn.utils.clip_grad_norm_(parameters, config["training"]["clip_grad"])
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
-        pending = 0
         system.optimizer_steps += 1
         system.trained = True
         system.trained_modes.add(mode.value)
-        save_checkpoint(
-            out,
-            system,
-            optimizer,
-            scheduler=scheduler,
-            progress=progress,
-            dataset_hash=dataset.fingerprint,
-        )
+        record = {}
+        sums, counts = summary[1 : 1 + len(names)], summary[1 + len(names) :]
+        for name, total, n in zip(names, sums, counts):
+            if n:
+                record[name] = total / n
+                s, c = interval.get(name, (0.0, 0))
+                interval[name] = (s + total, c + int(n))
+        records.append(record)
+        window_count += len(batch_windows)
 
+    pending = []
+    stopped = False
     for epoch in range(progress["epoch"], epochs):
+        order = epoch_order(
+            len(dataset), config["training"]["seed"], epoch, schedule["shuffle"]
+        )
         first = progress["episode"] if epoch == progress["epoch"] else 0
-        for index in range(first, len(dataset)):
-            episode = dataset[index]
-            with torch.no_grad():
-                features = features_from_episode(episode, system.plant.geometry, config)
-            labels = labels_for_episode(
-                episode.arrays["realized"], config, episode.arrays["valid"]
-            )
-            chunks = list(windows(episode, config, mode))
-            first_window = (
-                progress["window"]
-                if index == first and epoch == progress["epoch"]
-                else 0
-            )
-            for window, (start, end) in enumerate(chunks):
-                if window < first_window:
-                    continue
-                losses, _ = system.loss_for_window(
-                    episode, start, end, features, labels
-                )
-                progress = {"epoch": epoch, "episode": index, "window": window + 1}
-                if not losses:
-                    continue
-                loss = sum(losses.values())
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f"Non-finite loss in {episode.identifier}")
-                (loss / accum).backward()
-                pending += 1
-                records.append({k: float(v.detach()) for k, v in losses.items()})
-                if pending == accum:
-                    update()
-                    if max_steps is not None and system.optimizer_steps >= max_steps:
-                        return records
-            progress = {"epoch": epoch, "episode": index + 1, "window": 0}
+        skip = progress["window"] if epoch == progress["epoch"] else 0
+        stream = prepared_windows(
+            dataset,
+            order[first:],
+            system,
+            mode in SENSING_MODES,
+            settings["throughput"]["workers"],
+        )
+        for k, index, window in stream:
+            if k == 0 and index < skip:
+                continue
+            # Progress names the next unconsumed window of the shuffled order.
+            progress = {"epoch": epoch, "episode": first + k, "window": index + 1}
+            if not window["usable"]:
+                continue
+            pending.append(window)
+            if len(pending) < accum:
+                continue
+            step(pending)
+            pending = []
+            report()
+            if max_steps is not None and system.optimizer_steps >= max_steps:
+                stopped = True
+                break
+            if clock.monotonic() - saved_at >= schedule["checkpoint_minutes"] * 60:
+                checkpoint()
+        if stopped:
+            break
         progress = {"epoch": epoch + 1, "episode": 0, "window": 0}
     if pending:
-        update()
-    elif records:
-        save_checkpoint(
-            out,
-            system,
-            optimizer,
-            scheduler=scheduler,
-            progress=progress,
-            dataset_hash=dataset.fingerprint,
-        )
-    if not records:
+        step(pending)
+    report(force=True)
+    if records:
+        checkpoint()
+    else:
         raise ValueError(
             f"No usable supervision for mode {mode.value}; check display targets, self-reports and validity masks"
         )

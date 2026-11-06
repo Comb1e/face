@@ -1,8 +1,17 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 import torch
 from .config import GROUP_INDEX
+
+
+class TrainMode(str, Enum):
+    SENSING = "sensing"
+    CONTROL = "control"
+    ALIGNMENT = "alignment"
+    REGULATION = "regulation"
+    JOINT = "joint"
 
 
 @dataclass
@@ -81,3 +90,5 @@ class Episode:
     text: list[dict[str, Any]]
     self_reports: list[dict[str, Any]]
     metadata: dict[str, Any]
+    # Stored derivations of the arrays (for example a replay-store stage track).
+    derived: dict[str, Any] = field(default_factory=dict)
