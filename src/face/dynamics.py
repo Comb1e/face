@@ -72,6 +72,7 @@ class ActuationPlant(nn.Module):
         generator=None,
         observation_noise=True,
         disturbance=None,
+        shared_noise=False,
     ):
         p = self.config["plant"]
         dt = 1 / p["hz"]
@@ -83,9 +84,10 @@ class ActuationPlant(nn.Module):
         if disturbance is not None:
             target = (target + disturbance).clamp(0, 1)
         if p["actuator_noise"]:
+            noise_shape = (1, 51) if shared_noise else target.shape
             target = (
                 target
-                + torch.randn(target.shape, generator=generator, device=target.device)
+                + torch.randn(noise_shape, generator=generator, device=target.device)
                 * p["actuator_noise"]
             ).clamp(0, 1)
         actuator = oscillator_step(
@@ -98,9 +100,10 @@ class ActuationPlant(nn.Module):
         actuator = OscillatorState(pos, vel)
         observed = pos
         if observation_noise and p["observation_noise"]:
+            noise_shape = (1, 51) if shared_noise else pos.shape
             observed = (
                 pos
-                + torch.randn(pos.shape, generator=generator, device=pos.device)
+                + torch.randn(noise_shape, generator=generator, device=pos.device)
                 * p["observation_noise"]
             ).clamp(0, 1)
         velocity = (observed - state.previous_observation) / dt

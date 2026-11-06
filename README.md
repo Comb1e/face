@@ -1,6 +1,6 @@
 # Face research prototype
 
-A closed-loop facial expression research system: a FLAME face plant, a causal expression controller, realized-state sensing, and the real Qwen3-0.6B language model. The numerical heads and body interface are initially untrained. No participant capture or dataset collection is included.
+A closed-loop facial expression research system with a FLAME face plant, a causal expression controller, and realized-state sensing. Reflex–regulation v2 pairs separate felt and shown states with 8-bit Qwen3.5-2B. Fresh numerical heads and face feedback require training.
 
 ## Requirements
 
@@ -51,13 +51,17 @@ python -m face train --mode sensing --manifest data/prepared-v2/episodes.jsonl -
 
 Other modes are `control`, `alignment`, `regulation`, and `joint`. Use `--checkpoint` to initialize a later stage and `--resume` to resume optimizer/progress state. `infer` and `evaluate` require a checkpoint. Run `python -m face --help` or the relevant subcommand's `--help` for arguments.
 
-Start a live conversation with your trained controller:
+Start reflex–regulation v2 with 8-bit Qwen3.5-2B and your calibrated FLAME rig:
 
 ```powershell
-.\.venv\Scripts\python -m face chat --checkpoint runs/control.pt --rig assets/rig_v2.npz --device cuda --offline
+python -m pip install -e ".[reflex]"
+python -m face download-reflex
+python -m face chat --reflex --rig assets/rig_v2.npz --device cuda --offline
 ```
 
-Open [http://127.0.0.1:8766](http://127.0.0.1:8766). Fill in any of **Character**, **Experience**, and **Hobbies** to describe who Qwen is playing. Use **User prompt** to describe what is happening around the character now. Expand **Full Qwen prompt** to inspect the shared profile, conversation history, and current message. Qwen caches that text within the 2,048-position budget. For each reply token it processes the latest face frame and the reply so far from layer 1. The page indicates the checkpoint's face-to-language alignment status. **Stop** discards the current turn. **New session** clears the conversation, user prompt, and face state while keeping the three profile fields.
+Open [http://127.0.0.1:8766](http://127.0.0.1:8766). Fill in **Character**, **Experience**, and **Hobbies**, then describe an external event. **Compare felt and shown** displays both simulations. **Full Qwen prompt** shows the cached text. The current face feedback and internal deliberation are transient. **New session** clears the conversation and simulator state and retains the profile fields.
+
+Add `--checkpoint runs/reflex-c.pt` to load trained v2 weights. Fresh runs are flagged as untrained in the browser. The v2 controller starts from scratch and has its own checkpoint format. See [v2 episode format and training commands](EPISODES.md#reflexregulation-v2).
 
 Each optimizer step runs its `accumulation` windows as one padded batch, with BF16 compute over FP32 master weights. The first run on a split replays each episode through the rig once and stores the replayed features under `.cache/replay/`; later stages and `evaluate` reuse them. Workers, the cache location, activation recomputation, shuffling, and the checkpoint and log intervals are set in [`training.toml`](src/face/training.toml), and `--settings` overrides them. These settings are outside the configuration fingerprint. Progress goes to stderr and to `<out>.metrics.jsonl`.
 
@@ -81,13 +85,15 @@ $env:FACE_TEST_QWEN='1'
 python -m pytest tests/test_qwen_integration.py -q
 $env:FACE_TEST_RIG='assets/rig_v2.npz'
 python -m pytest tests/test_flame_integration.py -q
+$env:FACE_TEST_REFLEX='1'
+python -m pytest tests/test_reflex.py -q
 ```
 
 The real-model test performs bounded forward/backward checks in all five modes without optimizer training. Geometry tests skip explicitly when a rig is absent. Rig validation includes lip landmark clearance as a proxy; Blender surface inspection is also required before claiming anatomical quality. Simulation time and measured inference latency are reported separately.
 
 `assets/rig_v2.npz` passes every numerical geometry check. Its jaw controls are FLAME jaw-joint rotations, and the expression shapes are fitted within FLAME's expression space; see [rig status](NEXT_STEPS.md#correct-and-inspect-the-rig).
 
-The bounded integration check ran the real Qwen backend, full FLAME runtime and a delayed 120-tick differentiable regulation window on the 8 GB GPU, with about 1.44 GiB peak allocated memory. No learned expression quality or real-time throughput claim follows from this component check.
+The earlier Qwen3-0.6B integration check ran FLAME and a delayed 120-tick differentiable regulation window on the 8 GB GPU, with about 1.44 GiB peak allocated memory.
 
 Blender 5.4.0 Alpha was checked with the supplied executable: all 70 evaluated shape cases match the simulator. Open `runs/rig-v2-review/face-v2.blend`; front/side previews are in `runs/rig-v2-review/inspection/`.
 

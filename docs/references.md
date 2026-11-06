@@ -15,3 +15,10 @@ Only sources used for this implementation are listed. The existing design docume
 - Racković et al., *Accurate and Interpretable Solution of the Inverse Rig for Realistic Blendshape Models with Quadratic Corrective Terms* (2023), [arXiv:2302.04843](https://arxiv.org/abs/2302.04843). Inverse-rig fitting with pairwise corrective terms and an L1 sparsity penalty on bounded weights; used for the retargeting objective, not its specific algorithm.
 
 The exact zero-order-hold second-order update is independently checked against a SciPy augmented state-space matrix exponential. The held-out feature diagnostic uses uniform multi-output R², giving each PCA and strain field equal weight; the variance-weighted score is also saved because pooling unnormalized errors across different physical units can be misleading.
+
+## Reflex–regulation v2
+
+- Gross and Levenson, *Emotional suppression: physiology, self-report, and expressive behavior* (1993), [study](https://pubmed.ncbi.nlm.nih.gov/8326473/). Motivation for separating the simulated felt response from visible display. Regional timing and leakage are design parameters.
+- Perez et al., *FiLM: Visual Reasoning with a General Conditioning Layer* (2018), [paper](https://arxiv.org/abs/1709.07871). Feature-wise affine conditioning of the shared trunk.
+- [Official Qwen3.5-2B model and chat template](https://huggingface.co/Qwen/Qwen3.5-2B), revision `15852e8c16360a2fea060d615a32b45270f8a8fc`. Thinking delimiter, text-only decoder, and hybrid recurrent and full-attention state.
+- Dettmers et al., *LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale* (2022), [paper](https://arxiv.org/abs/2208.07339). Frozen 8-bit Qwen linear weights via bitsandbytes.

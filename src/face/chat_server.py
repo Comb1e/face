@@ -104,7 +104,12 @@ class ChatWorker:
                         raise ValueError("A browser session is already connected")
                     self.stream.close()
                 stream = Stream()
-                chat = LiveChat(self.system, stream.publish)
+                if hasattr(self.system, "completed_stages"):
+                    from .reflex_chat import ReflexChat
+
+                    chat = ReflexChat(self.system, stream.publish)
+                else:
+                    chat = LiveChat(self.system, stream.publish)
                 self.stream, self.chat = stream, chat
                 self.deadline = monotonic()
                 result.set_result(stream)
@@ -294,6 +299,8 @@ def serve_chat(system, port=8766):
                     **event,
                     "vertices": base64.b64encode(event["vertices"]).decode("ascii"),
                 }
+                if "felt" in event:
+                    event["felt"] = base64.b64encode(event["felt"]).decode("ascii")
             payload = json.dumps(event, separators=(",", ":"), ensure_ascii=True)
             self.wfile.write(("data: " + payload + "\n\n").encode())
 

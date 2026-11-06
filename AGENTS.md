@@ -22,6 +22,8 @@
 - `annotation.py`, `annotation.html`, `annotation.toml`: causal-prefix human review, local mesh previews, and provenance-checked language-target imports.
 - `scheduler.py`, `runtime.py`, `validation.py`, `cli.py`: timed brain transitions, offline closed-loop runs, checks, and commands.
 - `chat.py`, `chat_server.py`, `chat.html`, `mesh.js`: live session, text-only Qwen cache, current-frame conditioning, token and vertex streams, and shared WebGL preview.
+- `reflex.py`, `reflex.toml`, `reflex_qwen.py`, `reflex_chat.py`: shared felt and displayed controller, regional regulator, 8-bit Qwen3.5 text cache, and deliberation state machine.
+- `reflex_data.py`, `reflex_training.py`: paired synthetic targets from existing motion, staged training, v2 checkpoints, and evaluation.
 - `tools/blender_rig.py`, `blender_inspect.py`: dedicated Solid-shaded Blender scene, evaluated shape/topology verification and front/side previews; no live MCP dependency.
 - `tools/retarget_sweep.py`, `retarget_acceptance.py`: L1-weight sweep with a SciPy solver check, and pre-registered checks of a rebuilt bundle.
 - `tests/`: independent numerical controls and opt-in real-model/real-asset integration checks.

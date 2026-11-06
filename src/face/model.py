@@ -75,14 +75,16 @@ class TrunkBlock(nn.Module):
 
 
 class ExpressionModel(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, text_width=1024):
         super().__init__()
         self.config = config
         # Activation recomputation is a memory/speed choice, not model state.
         self.checkpointing = True
         d = config["model"]["width"]
         self.state_stem = nn.Sequential(nn.Linear(201, d), nn.GELU(), nn.Linear(d, d))
-        self.tap_adapter = nn.Sequential(nn.LayerNorm(1024), nn.Linear(1024, d))
+        self.tap_adapter = nn.Sequential(
+            nn.LayerNorm(text_width), nn.Linear(text_width, d)
+        )
         self.blocks = nn.ModuleList(
             [
                 TrunkBlock(i in (1, 3, 5), config)
@@ -111,13 +113,13 @@ class ExpressionModel(nn.Module):
             ]
         )
         self.projector = nn.Sequential(
-            nn.Linear(d, 1024), nn.GELU(), nn.Linear(1024, 1024)
+            nn.Linear(d, text_width), nn.GELU(), nn.Linear(text_width, text_width)
         )
-        self.register_buffer("projector_scale", torch.ones(1024))
+        self.register_buffer("projector_scale", torch.ones(text_width))
         self.register_buffer("projector_calibrated", torch.tensor(False))
         self.register_buffer("projector_calibration_tokens", torch.tensor(0))
         self.intent_head = nn.Sequential(
-            nn.Linear(1024, d), nn.GELU(), nn.Linear(d, 109)
+            nn.Linear(text_width, d), nn.GELU(), nn.Linear(d, 109)
         )
         nn.init.normal_(self.intent_head[-1].weight, std=1e-4)
         nn.init.zeros_(self.intent_head[-1].bias)
@@ -138,6 +140,10 @@ class ExpressionModel(nn.Module):
         times=None,
         text_times=None,
         text_valid=None,
+        conditioning=None,
+        text_residual=None,
+        text_residual_times=None,
+        controls_only=False,
     ):
         b, t, _ = features.shape
         d = self.config["model"]["width"]
@@ -156,6 +162,8 @@ class ExpressionModel(nn.Module):
         positional[..., 0::2] = torch.sin(positions[..., None] * divisor)
         positional[..., 1::2] = torch.cos(positions[..., None] * divisor)
         x = self.state_stem(features) + positional
+        if conditioning is not None:
+            x = x + conditioning
         ticks = (times * 60).round().long()
         causal = (ticks[:, :, None] >= ticks[:, None, :]) & (
             (ticks[:, :, None] - ticks[:, None, :]) < self.config["model"]["window"]
@@ -176,6 +184,10 @@ class ExpressionModel(nn.Module):
                 else text_valid
             )
             allowed = (times[:, :, None] >= tt[:, None, 1:]) & valid[:, None, 1:]
+            if text_residual is not None:
+                late = times[:, :, None] >= text_residual_times[:, None, 1:]
+                text = torch.cat((text, text + text_residual[:, 1:].to(text.dtype)), 1)
+                allowed = torch.cat((allowed & ~late, allowed & late), -1)
         for block in self.blocks:
             if self.checkpointing and self.training and torch.is_grad_enabled():
                 x = checkpoint(
@@ -184,6 +196,9 @@ class ExpressionModel(nn.Module):
             else:
                 x = block(x, text, causal, allowed, intent)
         hidden = self.norm(x)
+        if controls_only:
+            last = hidden[:, -1]
+            return self.expression_head(last).sigmoid(), last
         forecast = self.forecast_head(hidden)
         forecast = torch.cat(
             (
@@ -211,11 +226,14 @@ class ExpressionModel(nn.Module):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=hidden.is_cuda):
             return self._summarize(hidden)
 
-    def _summarize(self, hidden):
+    def _summarize(self, hidden, extra=None):
         q = self.queries[None].expand(len(hidden), -1, -1)
         for block in self.summary_blocks:
             q = block(q, hidden)
-        return self.projector(q) * self.projector_scale
+        projected = self.projector[0](q)
+        if extra is not None:
+            projected = projected + extra.to(projected.dtype)
+        return self.projector[2](self.projector[1](projected)) * self.projector_scale
 
     @torch.no_grad()
     def calibrate_projector(self, text_hidden, summary_hidden):

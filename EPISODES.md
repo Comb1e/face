@@ -94,3 +94,34 @@ python -m face prepare-reports --manifest data/prepared-v2/episodes.jsonl --rig 
 ```
 
 Selection is deterministic; a larger queue contains some previously selected clips. Keep one response record per task using the interface, and avoid importing the same task twice. The importer refuses an empty set of accepted reports and never starts training.
+
+## Reflex–regulation v2
+
+V2 uses canonical 60 Hz motion from the prepared releases. Start by preparing a replay manifest and training the felt controller.
+
+```powershell
+python -m face prepare-reflex --source data/prepared-v2/text_episodes.jsonl --out data/reflex/observed.jsonl
+python -m face train-reflex --stage 0 --manifest data/reflex/observed.jsonl --rig assets/rig_v2.npz --out runs/reflex-0.pt --device cuda --offline
+```
+
+For regulation, create a second JSONL manifest with one authored scenario per row. Each row pairs a felt source with a calm or attentive source. Paths resolve relative to this manifest. The NPZ files use the existing `time`, `realized` and optional `valid` arrays with the canonical control order. Keep each source clip and each scenario ID in one split. Pair variants by changing persona and tier while keeping their scenario ID and split.
+
+```json
+{"id":"accusation-naive-01","split":"train","family":"accusation","scenario":"found-keys","profile":"You are nervous under pressure and try to sound composed.","persona":{"reactivity":0.8,"guilt_sensitivity":0.9,"self_control":0.4,"deception_skill":0.2},"event":"An officer says they found your keys at the scene.","key_token":6,"felt":"motion/alarm.npz","calm":"motion/attentive.npz","tier":"partial","onset_tick":10,"decision_ticks":[46,51,58],"frames":120,"trace":"The mention of the keys catches me off guard. I should answer calmly.","reply":"Where exactly did you find them?"}
+```
+
+- **Scenario families** include `accusation`, `bad_news`, `bluff`, `polite_disappointment`, `suppressed_anger`, `suppressed_laughter`, `innocent_confusion`, and `reassurance`. For a genuine reaction without a mask, set `tier` to `none`. Mask tiers are `success`, `partial`, and `failure`.
+- **Timing** uses 60 Hz ticks. `key_token` is zero-based in the tokenized event. Optional `event_tick` defines when that token arrives. `onset_tick`, `peak_tick` and values in `decision_ticks` are relative to that arrival. Supply observed decision durations in `decision_ticks` to sample from them. Optional `felt_start` and `calm_start` select the source frames. To train afterglow, add an absolute `release_tick` and include enough ticks after it.
+- **Targets** are compiled during training with regional ramps, timing jitter, affect leakage, lip pressure and blink cues. Optional `amplitudes` maps v2 group names to peak values. `leak`, `lip_press`, `effort_seconds`, and `afterglow_seconds` override synthetic target defaults.
+- **Deliberation** uses a reviewed Qwen3.5 thinking trace in `trace` and the public response in `reply`. Keep the two text fields separate and omit model delimiters. Use a consistent persona and decision across the trace and motion specification. Trace review and scenario authoring are external inputs. Stage C requires a trace and uses a public reply for language alignment when supplied. Optional `sentence_targets` gives `after_reply_token` (a one-based token count), 115 `delta` values, and one `arousal` value, bounded to ±0.1.
+
+```powershell
+python -m face train-reflex --stage A --manifest data/reflex/scenarios.jsonl --checkpoint runs/reflex-0.pt --rig assets/rig_v2.npz --out runs/reflex-a.pt --device cuda --offline
+python -m face train-reflex --stage B --manifest data/reflex/scenarios.jsonl --replay data/prepared-v2/text_episodes.jsonl --checkpoint runs/reflex-a.pt --rig assets/rig_v2.npz --out runs/reflex-b.pt --device cuda --offline
+python -m face train-reflex --stage C --manifest data/reflex/scenarios.jsonl --checkpoint runs/reflex-b.pt --rig assets/rig_v2.npz --out runs/reflex-c.pt --device cuda --offline
+python -m face evaluate-reflex --manifest data/reflex/scenarios.jsonl --checkpoint runs/reflex-c.pt --rig assets/rig_v2.npz --device cuda --offline
+```
+
+Use `--resume` with the same stage, split and manifests to restore optimizer and progress state. For Stage D, tune regional values using a TOML override passed as `--reflex-settings` to chat and evaluation. Compare held-out clips and review the felt and shown faces together. Stage D does not update model weights. Optional Qwen LoRA is outside the frozen 8-bit training stages.
+
+Phase 3 thought feedback is off by default. Set `thinking_feedback = true` under `[regulator]` in the v2 settings for training and chat to let later thinking tokens feed the felt controller after the initial reflex window. The sentence head activates in chat after Stage C has seen explicit sentence targets.

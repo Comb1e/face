@@ -153,6 +153,11 @@ def main(argv=None):
     p.add_argument("--rig")
     p = sub.add_parser("download-qwen")
     p.add_argument("--local-dir")
+    sub.add_parser("download-reflex", help="Download pinned Qwen3.5-2B for v2")
+    p = sub.add_parser("prepare-reflex", help="Build a v2 Stage 0 motion replay manifest")
+    p.add_argument("--source", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--limit-per-split", type=int)
     p = sub.add_parser("prepare-rig")
     for name in ("model", "landmarks", "masks", "out"):
         p.add_argument("--" + name, required=True)
@@ -218,7 +223,7 @@ def main(argv=None):
         p.add_argument("--rig", required=name == "chat")
         p.add_argument("--device")
         p.add_argument("--offline", action="store_true")
-        p.add_argument("--checkpoint", required=name != "train")
+        p.add_argument("--checkpoint", required=name in ("evaluate", "infer"))
         if name in ("train", "evaluate"):
             p.add_argument("--manifest", required=True)
             p.add_argument(
@@ -241,6 +246,26 @@ def main(argv=None):
             p.add_argument("--out", default="runs/inference.npz")
         if name == "chat":
             p.add_argument("--port", type=int, default=8766)
+            p.add_argument("--reflex", action="store_true", help="Use reflex–regulation v2")
+            p.add_argument("--reflex-settings", help="Optional v2 timing and training TOML")
+    for name in ("train-reflex", "evaluate-reflex"):
+        p = sub.add_parser(name)
+        p.add_argument("--rig", required=True)
+        p.add_argument("--manifest", required=True)
+        p.add_argument("--checkpoint", required=name == "evaluate-reflex")
+        p.add_argument("--device")
+        p.add_argument("--offline", action="store_true")
+        p.add_argument("--reflex-settings", help="Optional v2 timing and training TOML")
+        p.add_argument("--split", default="train" if name == "train-reflex" else "test")
+        if name == "train-reflex":
+            p.add_argument("--stage", choices=("0", "A", "B", "C"), required=True)
+            p.add_argument("--replay")
+            p.add_argument("--resume")
+            p.add_argument("--out", required=True)
+            p.add_argument("--epochs", type=int, default=1)
+            p.add_argument("--max-steps", type=int)
+        else:
+            p.add_argument("--limit", type=int, default=200)
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -260,6 +285,48 @@ def main(argv=None):
                     )
                 }
             )
+        elif args.command == "download-reflex":
+            from huggingface_hub import snapshot_download
+            from .reflex_qwen import MODEL, REVISION
+
+            emit({"snapshot": snapshot_download(
+                MODEL, revision=REVISION,
+                allow_patterns=["*.json", "*.jinja", "*.safetensors", "*.txt", "LICENSE"],
+            )})
+        elif args.command == "prepare-reflex":
+            from .reflex_data import prepare_reflex
+
+            emit(prepare_reflex(args.source, args.out, args.limit_per_split))
+        elif args.command in ("train-reflex", "evaluate-reflex") or (
+            args.command == "chat" and args.reflex
+        ):
+            from .geometry import RigGeometry
+            from .reflex import ReflexModel
+            from .reflex_qwen import ReflexQwen
+            from .reflex_training import evaluate, fit, load
+            from .training import seed_everything
+
+            seed_everything(config["training"]["seed"])
+            device = torch.device(args.device or "cuda")
+            if device.type == "cuda" and not torch.cuda.is_available():
+                raise ValueError("CUDA is unavailable. Select --device cpu for an 8-bit CPU run.")
+            torch.set_num_threads(min(4, torch.get_num_threads()))
+            rig = RigGeometry(args.rig).to(device)
+            if not rig.metadata["calibrated"]:
+                raise ValueError("Reflex–regulation requires a calibrated FLAME rig")
+            bridge = ReflexQwen(device, offline=args.offline)
+            model = ReflexModel(config, bridge, rig, overrides=args.reflex_settings)
+            if args.command == "train-reflex":
+                emit(fit(model, args))
+            else:
+                if args.checkpoint:
+                    load(args.checkpoint, model, allow_settings_override=bool(args.reflex_settings))
+                if args.command == "evaluate-reflex":
+                    emit(evaluate(model, args))
+                else:
+                    from .chat_server import serve_chat
+
+                    serve_chat(model, args.port)
         elif args.command == "prepare-rig":
             from .geometry import prepare_rig
 
@@ -404,6 +471,8 @@ def main(argv=None):
             from .batches import load_settings
             from .data import EpisodeDataset
 
+            if args.command == "chat" and not args.checkpoint:
+                raise ValueError("Pass --reflex for Qwen3.5-2B or --checkpoint for legacy chat")
             seed_everything(config["training"]["seed"])
             saved = (
                 torch.load(
@@ -414,6 +483,8 @@ def main(argv=None):
                 if (args.checkpoint or getattr(args, "resume", None))
                 else None
             )
+            if args.command == "chat" and saved.get("version") == "reflex-regulation-v2":
+                raise ValueError("Use face chat --reflex with a v2 checkpoint")
             if saved is not None and args.config is None:
                 config = saved["config"]
             mode = args.mode if args.command == "train" else saved["mode"]

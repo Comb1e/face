@@ -19,6 +19,9 @@
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
     .between { justify-content: space-between }
     canvas { display: block; width: 100%; height: 390px; margin: 12px 0; border-radius: 8px; background: #1f2935 }
+    .face-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+    .face-pair[hidden], canvas[hidden], #compare-label[hidden] { display: none }
+    .face-pair canvas { height: 255px; margin: 4px 0 12px }
     button, textarea { font: inherit; border: 1px solid #496178; color: inherit; border-radius: 7px; background: #1f3142 }
     button { padding: 7px 11px; cursor: pointer }
     button:disabled { opacity: .45; cursor: default }
@@ -56,11 +59,17 @@
         <section class="panel" aria-label="Live face">
             <div class="row between"><h2>Face</h2><span id="clock" class="muted"></span></div>
             <canvas id="face" aria-label="Animated face mesh"></canvas>
+            <div class="face-pair" id="face-pair" hidden>
+                <div>Shown<canvas id="shown-face" aria-label="Shown face mesh"></canvas></div>
+                <div>Felt<canvas id="felt-face" aria-label="Felt face mesh"></canvas></div>
+            </div>
             <div class="row" id="views">
                 <button type="button" data-yaw="0" aria-pressed="true">Front</button>
                 <button type="button" data-yaw="0.785398" aria-pressed="false">Three-quarter</button>
                 <button type="button" data-yaw="1.570796" aria-pressed="false">Side</button>
             </div>
+            <label id="compare-label" hidden><input type="checkbox" id="compare"> Compare felt and shown</label>
+            <p id="ramp" class="muted"></p>
             <p id="stats" class="muted"></p>
             <fieldset id="system-prompt">
                 <legend>System prompt</legend>
@@ -91,7 +100,7 @@
             </form>
             <details class="panel prompt-details">
                 <summary>Full Qwen prompt</summary>
-                <p class="muted">Text for the latest turn, including Qwen's chat markers. For each reply token, Qwen adds vectors from the latest face frame after this text and before the reply so far.</p>
+                <p class="muted">Text for the latest turn, including Qwen's chat markers. Face vectors follow this text at layer 1. In reflex–regulation mode, they summarize the latest felt and shown states, their recent motion, and timing.</p>
                 <pre id="qwen-prompt" tabindex="0" aria-label="Qwen prompt text"></pre>
             </details>
         </section>
@@ -104,6 +113,7 @@
     const storageKey = 'face-chat-session';
     const profileFields = Array.from($('system-prompt').querySelectorAll('textarea'));
     let session, revision = 0, active, stream, mesh, neutral, scene;
+    let shownMesh, feltMesh, drawnFelt;
     let yaw = 0, pendingFrame, drawn, scheduled = false, inFlight = false;
     let frameTimes = [];
 
@@ -113,15 +123,22 @@
         $('reset').disabled = !session || !revision || inFlight;
     }
     function fail(error) { $('error').textContent = error.message; }
+    function vertices(encoded) {
+        const bytes = Uint8Array.fromBase64
+            ? Uint8Array.fromBase64(encoded)
+            : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+        return new Float32Array(bytes.buffer);
+    }
     function paint() {
         scheduled = false;
         if (pendingFrame) {
             const frame = pendingFrame;
             pendingFrame = null;
-            const bytes = Uint8Array.fromBase64
-                ? Uint8Array.fromBase64(frame.vertices)
-                : Uint8Array.from(atob(frame.vertices), c => c.charCodeAt(0));
-            drawn = new Float32Array(bytes.buffer);
+            drawn = vertices(frame.vertices);
+            if (frame.felt && $('compare').checked) drawnFelt = vertices(frame.felt);
+            if (frame.ramp) $('ramp').textContent = frame.ramp.map(
+                (value, i) => ['Upper', 'Mid', 'Gaze', 'Lower'][i] + ' ' + Math.round(value * 100) + '%'
+            ).join(' · ');
             const now = performance.now();
             frameTimes.push(now);
             while (frameTimes[0] < now - 1000) frameTimes.shift();
@@ -129,7 +146,10 @@
                 (frame.tick / scene.hz).toFixed(2) + ' s simulated · ' + frameTimes.length + ' frames/s';
             $('clock').title = 'Simulation scheduling delay: ' + frame.lag_ms.toFixed(1) + ' ms';
         }
-        mesh.draw(drawn, yaw);
+        if ($('compare').checked) {
+            shownMesh.draw(drawn, yaw);
+            feltMesh.draw(drawnFelt, yaw);
+        } else mesh.draw(drawn, yaw);
     }
     function schedulePaint() {
         if (!scheduled) {
@@ -157,13 +177,17 @@
         } else if (data.kind === 'reset') {
             revision = data.revision;
             active = pendingFrame = null;
-            drawn = neutral;
+            drawn = drawnFelt = neutral;
             frameTimes = [];
             $('messages').replaceChildren();
             $('prompt').value = '';
-            for (const id of ['stats', 'clock', 'error', 'qwen-prompt']) $(id).textContent = '';
+            for (const id of ['stats', 'clock', 'error', 'qwen-prompt', 'ramp']) $(id).textContent = '';
             const untrained = data.metadata.untrained_components;
-            $('warning').textContent = untrained.includes('summary_language_alignment')
+            const reflex = data.metadata.architecture === 'reflex-regulation-v2';
+            $('compare-label').hidden = !reflex;
+            $('warning').textContent = reflex
+                ? 'Qwen3.5-2B · 8-bit · Untrained: ' + (untrained.join(', ') || 'none')
+                : untrained.includes('summary_language_alignment')
                 ? 'Experimental replies · this checkpoint has no trained face-to-language alignment.'
                 : 'Experimental replies · live face conditioning starts at layer 1. Alignment was trained for layer 7.';
             $('status').textContent = 'Ready';
@@ -194,6 +218,11 @@
                 $('status').textContent = 'Preparing context…';
                 $('stats').textContent = '';
                 scroll();
+            } else if (active?.id === data.turn && data.kind === 'phase') {
+                $('status').textContent = ({
+                    listen: 'Preparing context…', reflex: 'Reacting…', think: 'Thinking…',
+                    regulate: 'Regulating…', speak: 'Streaming…', afterglow: 'Relaxing…',
+                })[data.phase];
             } else if (active?.id === data.turn && data.kind === 'token') {
                 $('status').textContent = 'Streaming…';
                 active.report.content.textContent = data.text;
@@ -254,6 +283,18 @@
     };
     $('stop').onclick = () => command('/stop');
     $('reset').onclick = () => command('/reset');
+    $('compare').onchange = () => {
+        const compare = $('compare').checked;
+        if (compare && !feltMesh) {
+            shownMesh = meshView($('shown-face'));
+            feltMesh = meshView($('felt-face'));
+            shownMesh.scene(scene.faces, neutral);
+            feltMesh.scene(scene.faces, neutral);
+        }
+        $('face-pair').hidden = !compare;
+        $('face').hidden = compare;
+        schedulePaint();
+    };
     for (const button of $('views').querySelectorAll('button')) {
         button.onclick = () => {
             yaw = Number(button.dataset.yaw);
@@ -268,7 +309,7 @@
         const response = await fetch('/scene');
         if (!response.ok) throw Error('Could not load the face geometry.');
         scene = await response.json();
-        drawn = neutral = new Float32Array(scene.neutral.flat());
+        drawn = drawnFelt = neutral = new Float32Array(scene.neutral.flat());
         mesh.scene(scene.faces, neutral);
         new ResizeObserver(schedulePaint).observe($('face'));
         const previous = sessionStorage.getItem(storageKey) || '';

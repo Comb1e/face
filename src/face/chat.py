@@ -26,6 +26,33 @@ def matching_prefix(previous, current):
     return min(len(previous), len(current))
 
 
+def event_messages(previous, text, profile, *, thinking=False):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Enter an environment prompt")
+    if not isinstance(profile, str):
+        raise ValueError("The system prompt must be text")
+    reserved = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
+    if thinking:
+        reserved += ("<think>", "</think>")
+    if any(marker in content for content in (profile, text) for marker in reserved):
+        raise ValueError("A prompt contains a reserved Qwen delimiter")
+    system = "\n\n".join(
+        part
+        for part in (
+            "The character profile in this message describes you.",
+            profile,
+            "The user prompt describes events currently happening in the external world around you.",
+            "You need to react based on your character setting and the events happening.",
+        )
+        if part
+    )
+    return [
+        {"role": "system", "content": system},
+        *previous[1:],
+        {"role": "user", "content": text},
+    ]
+
+
 class TextCacheView(Cache):
     """Supply a layer's full attention inputs without retaining suffix KV."""
 
@@ -200,32 +227,8 @@ class LiveChat:
     def submit(self, text, system_prompt=""):
         if self.turn is not None:
             raise ValueError("A reply is already in progress")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("Enter an environment prompt")
-        if not isinstance(system_prompt, str):
-            raise ValueError("The system prompt must be text")
-        if any(
-            marker in content
-            for content in (system_prompt, text)
-            for marker in ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
-        ):
-            raise ValueError("A prompt contains a reserved Qwen delimiter")
         started = monotonic()
-        system_content = "\n\n".join(
-            part
-            for part in (
-                "The character profile in this message describes you.",
-                system_prompt,
-                "The user prompt describes events currently happening in the external world around you.",
-                "You need to react based on your character setting and the events happening.",
-            )
-            if part
-        )
-        messages = [
-            {"role": "system", "content": system_content},
-            *self.messages[1:],
-            {"role": "user", "content": text},
-        ]
+        messages = event_messages(self.messages, text, system_prompt)
         ids = self.render(messages, generate=True)
         if len(ids) + self.body_size + self.reply_limit > CONTEXT_TOKENS:
             raise ValueError(
