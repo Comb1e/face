@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Causal face report labeling</title><style>
+body{font:16px system-ui,sans-serif;background:#f2f4f7;color:#172332;margin:0}main{max-width:1040px;margin:24px auto;padding:0 20px}h1{font-size:25px;margin-bottom:8px}.card{background:white;border:1px solid #d6dce3;border-radius:12px;padding:20px;margin:16px 0}p{line-height:1.5}canvas{display:block;width:100%;height:430px;background:#283344;border-radius:8px}button,input,select,textarea{font:inherit}button{padding:9px 14px;border:1px solid #8698ac;background:#fff;border-radius:6px;cursor:pointer}button.primary{background:#1857a4;color:#fff;border-color:#1857a4}button:disabled{opacity:.45;cursor:default}label{display:block;margin:12px 0 6px}textarea{box-sizing:border-box;width:100%;height:95px;padding:10px;border:1px solid #8698ac;border-radius:6px}.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}input[type=range]{flex:1}#error{color:#a01624;font-weight:600}#status{color:#285280;min-height:24px}.muted{color:#526477;font-size:14px}#choice{max-width:100%}#review{display:inline-block}input[type=text]{padding:8px;border:1px solid #8698ac;border-radius:5px}a{color:#1857a4}
+</style></head><body><main>
+<h1>Describe the face at the pause</h1>
+<p>Watch the one-second motion prefix. Write a short first-person description of the visible state at its final frame. Describe only changes visible within this prefix.</p>
+<div class="card"><div class="row"><label for="reviewer">Reviewer alias</label><input id="reviewer" type="text" autocomplete="off" maxlength="80"><span id="progress" class="muted"></span></div>
+<label for="choice">Review task</label><select id="choice"></select><p id="context" class="muted"></p>
+<canvas id="face" aria-label="Interactive face mesh preview"></canvas>
+<div class="row" style="margin-top:12px"><button id="play">Replay prefix</button><button id="final">Final frame</button><input id="frame" type="range" min="0" max="1" value="1" aria-label="Frame within causal prefix"><span id="clock"></span></div>
+<div class="row" style="margin-top:10px"><span>View</span><button id="front">Front</button><button id="angle">Three-quarter</button><button id="side">Side</button></div>
+<p class="muted">Source captions, future frames and generated suggestions are hidden. This is a reconstruction, not participant testimony. Do not infer feelings, intentions or causes. Teeth and tongue are unavailable. For MMHead, omit gaze: it was canonicalized rather than measured. Skip unclear motion or reconstruction artifacts.</p>
+</div>
+<div class="card"><label for="report">Your description (maximum 64 Qwen tokens, including EOS)</label><textarea id="report" placeholder="Write the report after watching the prefix."></textarea>
+<label><input id="review" type="checkbox"> I reviewed this prefix and wrote only what it supports.</label>
+<div class="row"><button id="save" class="primary">Save and next</button><button id="skip">Skip</button><button id="previous">Previous</button><button id="next">Next pending</button></div><p id="status" role="status"></p><p id="error" role="alert"></p>
+</div><p class="muted">Responses save locally after each action. Stop the Python server with Ctrl+C. Import accepted reports with the command in this queue’s README.txt. Saving here does not run training.</p>
+</main><script type="module">
+import {meshView} from "./mesh.js";
+const $=id=>document.getElementById(id);let tasks=[],index=0,preview=null,frameIndex=0,yaw=0,playing=false,playStart=0,loadVersion=0;
+async function api(path,options){const response=await fetch(path,options);const data=await response.json();if(!response.ok)throw Error(data.error||'Request failed');return data;}
+function fail(error){$('error').textContent=error.message;}
+const view=meshView($('face'));
+function draw(){if(!preview)return;
+ view.draw(preview.vertices[frameIndex],yaw);
+ $('frame').value=frameIndex;$('clock').textContent=preview.times[frameIndex].toFixed(3)+' s';}
+function updateProgress(){$('progress').textContent=tasks.filter(t=>t.response?.status==='accepted').length+' accepted · '+tasks.filter(t=>t.response?.status==='skipped').length+' skipped · '+tasks.length+' tasks';}
+async function loadTask(next){const version=++loadVersion;index=next;playing=false;preview=null;$('choice').value=index;$('save').disabled=true;$('error').textContent='';$('status').textContent='Loading causal prefix…';$('review').checked=false;
+ const task=tasks[index];$('report').value=task.response?.text||'';$('context').textContent=task.dataset+' · '+task.split+' split · report timestamp '+task.time.toFixed(3)+' s';
+ try{const data=await api('/preview/'+task.task_id);if(version!==loadVersion)return;preview=data;preview.vertices=data.vertices.map(frame=>new Float32Array(frame.flat()));frameIndex=data.vertices.length-1;view.scene(data.faces,preview.vertices[0]);
+ $('frame').max=frameIndex;$('save').disabled=false;$('status').textContent=task.response?'Saved status: '+task.response.status:'Pending review';draw();}catch(error){fail(error);}}
+function nextPending(){for(let i=1;i<=tasks.length;i++){const n=(index+i)%tasks.length;if(!tasks[n].response){loadTask(n);return;}}$('status').textContent='Every task has a saved response. You can revise any task using the selector.';}
+async function save(status){try{if(!preview)throw Error('Wait for the prefix to load.');const row=await api('/response',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_id:tasks[index].task_id,status,annotator:$('reviewer').value,text:$('report').value,reviewed_prefix:$('review').checked})});tasks[index].response=row;localStorage.setItem('face-reviewer',$('reviewer').value);updateProgress();$('error').textContent='';nextPending();}catch(error){fail(error);}}
+$('reviewer').value=localStorage.getItem('face-reviewer')||'';$('choice').onchange=()=>loadTask(Number($('choice').value));$('save').onclick=()=>save('accepted');$('skip').onclick=()=>save('skipped');$('next').onclick=nextPending;$('previous').onclick=()=>loadTask(Math.max(0,index-1));
+$('play').onclick=()=>{if(!preview)return;playing=true;frameIndex=0;playStart=performance.now();draw();};$('final').onclick=()=>{if(!preview)return;playing=false;frameIndex=preview.vertices.length-1;draw();};$('frame').oninput=()=>{playing=false;frameIndex=Number($('frame').value);draw();};
+for(const [id,value] of [['front',0],['angle',Math.PI/4],['side',Math.PI/2]])$(id).onclick=()=>{yaw=value;draw();};window.onresize=draw;
+function animate(now){if(playing&&preview){const elapsed=(now-playStart)/1000;let n=0;while(n+1<preview.times.length&&preview.times[n+1]-preview.times[0]<=elapsed)n++;if(n!==frameIndex){frameIndex=n;draw();}if(n===preview.times.length-1)playing=false;}requestAnimationFrame(animate);}requestAnimationFrame(animate);
+api('/tasks').then(data=>{tasks=data;if(!tasks.length)throw Error('This queue is empty.');tasks.forEach((t,i)=>{const o=document.createElement('option');o.value=i;o.textContent=(i+1)+' / '+tasks.length+' · '+t.dataset+' · '+t.split;$('choice').append(o);});updateProgress();loadTask(Math.max(0,tasks.findIndex(t=>!t.response)));}).catch(fail);
+</script></body></html>

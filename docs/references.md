@@ -1,0 +1,24 @@
+# Implementation references
+
+Only sources used for this implementation are listed. The existing design documents remain authoritative.
+
+- Li et al., *Learning a model of facial shape and expression from 4D scans* (2017), [paper/project](https://flame.is.tue.mpg.de/), [DOI](https://doi.org/10.1145/3130800.3130813). FLAME geometry, fixed-identity expression space and articulated joints.
+- [Official FLAME PyTorch implementation](https://github.com/soubhiksanyal/FLAME_PyTorch). Reference for linear blend skinning, pose correctives, landmark barycentrics and joint transforms; this package modernizes the array loading and fixes global/neck pose to zero. Licensed model files are supplied separately.
+- [SMIRK author repository, companion assets](https://github.com/georgeretsi/smirk/tree/main/assets). Supplies the public 68-landmark embedding and vertex masks missing from the user's model directory. Used files: `landmark_embedding.npy` (Git blob `40fe5090e02461c86d8c1831466ac22a4cae70c4`) and `FLAME_masks/FLAME_masks.pkl` (Git blob `128bc006d9325d8c61f1af527c22bb6056f7f595`). No SMIRK network or replacement face model is used.
+- [Qwen3-0.6B official checkpoint](https://huggingface.co/Qwen/Qwen3-0.6B), revision `c1899de289a04d12100db370d81485cdf75e47ca`. Actual pretrained model, tokenizer, architecture configuration and non-thinking chat template.
+- [Transformers Qwen3 implementation](https://github.com/huggingface/transformers/blob/v5.22.1/src/transformers/models/qwen3/modeling_qwen3.py). Split-forward rotary positions, causal masking, residual tap and final normalization. Split and unsplit real-weight forwards and greedy decoding are compared directly.
+- Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models* (2021), [paper](https://arxiv.org/abs/2106.09685), [PEFT interface](https://huggingface.co/docs/peft/package_reference/lora). Frozen pretrained weights with rank-16 trainable attention projections in blocks 7–28.
+- Aloni et al., *Express4D* (2025), [paper](https://arxiv.org/abs/2508.12438), [official project/code](https://github.com/jaron1990/Express4D). Source ARKit channel semantics, 60 Hz capture, clip-level captions and participant-count context; local CSV names and timecodes determine the actual conversion.
+- Wu et al., *MMHead* (2024), [paper](https://arxiv.org/html/2410.07757v1), [official repository](https://github.com/wsj-sjtu/MMHead). Source 25 Hz motion, expression50/jaw3 representation, FLAME 2020 model requirement and hierarchical annotations. Local motion/task lists determine conversion and overlap. The grouped preparation splits intentionally differ from the published protocol.
+- [KeyframeFace official release](https://github.com/wjc12345123/KeyframeFace). Used to distinguish its lightweight inference repository and generated examples from the separate captured-motion dataset; no generated example is included in prepared supervision.
+- Bertsekas, *Projected Newton Methods for Optimization Problems with Simple Constraints* (1982), [DOI](https://doi.org/10.1137/0320018). The two-metric projected Newton solver for bounded retargeting: Newton steps on the free set, scaled gradient steps on variables binding at a bound, and an Armijo rule along the projected arc.
+- Racković et al., *Accurate and Interpretable Solution of the Inverse Rig for Realistic Blendshape Models with Quadratic Corrective Terms* (2023), [arXiv:2302.04843](https://arxiv.org/abs/2302.04843). Inverse-rig fitting with pairwise corrective terms and an L1 sparsity penalty on bounded weights; used for the retargeting objective, not its specific algorithm.
+
+The exact zero-order-hold second-order update is independently checked against a SciPy augmented state-space matrix exponential. The held-out feature diagnostic uses uniform multi-output R², giving each PCA and strain field equal weight; the variance-weighted score is also saved because pooling unnormalized errors across different physical units can be misleading.
+
+## Reflex–regulation v2
+
+- Gross and Levenson, *Emotional suppression: physiology, self-report, and expressive behavior* (1993), [study](https://pubmed.ncbi.nlm.nih.gov/8326473/). Motivation for separating the simulated felt response from visible display. Regional timing and leakage are design parameters.
+- Perez et al., *FiLM: Visual Reasoning with a General Conditioning Layer* (2018), [paper](https://arxiv.org/abs/1709.07871). Feature-wise affine conditioning of the shared trunk.
+- [Official Qwen3.5-2B model and chat template](https://huggingface.co/Qwen/Qwen3.5-2B), revision `15852e8c16360a2fea060d615a32b45270f8a8fc`. Thinking delimiter, text-only decoder, and hybrid recurrent and full-attention state.
+- Dettmers et al., *LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale* (2022), [paper](https://arxiv.org/abs/2208.07339). Frozen 8-bit Qwen linear weights via bitsandbytes.

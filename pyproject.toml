@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "face-research"
+version = "0.1.0"
+description = "Closed-loop facial expression research with FLAME and Qwen3"
+requires-python = ">=3.11"
+dependencies = ["torch>=2.6", "numpy>=2", "scipy>=1.14", "transformers==5.22.1", "peft==0.21.2", "safetensors>=0.6", "huggingface-hub>=1.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "smplx==0.1.28"]
+reflex = ["bitsandbytes>=0.49,<0.51"]
+
+[project.scripts]
+face = "face.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+face = ["defaults.toml", "preparation.toml", "annotation.toml", "annotation.html", "training.toml", "reflex.toml", "chat.html", "mesh.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["qwen: integration using the real Qwen3 checkpoint", "flame: integration requiring local FLAME research assets"]

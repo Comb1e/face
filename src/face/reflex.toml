@@ -1,0 +1,39 @@
+[regulator]
+# Region order: upper, mid, gaze, lower.
+delay = [0.25, 0.15, 0.20, 0.10]
+ramp = [0.60, 0.35, 0.40, 0.25]
+leak = [0.30, 0.12, 0.10, 0.06]
+affect_rise = 0.15
+affect_decay = 2.0
+fatigue_rise = 15.0
+fatigue_decay = 30.0
+fatigue_leak = 0.5
+relaxation = 3.0
+skill_speed = 0.4
+low_control_slowdown = 0.6
+confidence = 0.6
+stream_interval = 8
+thinking_seconds = 6.0
+thinking_tokens = 128
+reflex_guard = 0.30
+reflex_peak_window = 0.80
+public_ramp_threshold = 0.8
+fast_summary = 0.25
+slow_summary = 1.5
+thinking_feedback = false
+afterglow_blink_duration = 0.20
+afterglow_blink_threshold = 0.2
+
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 1.5
+
+[training]
+intent_dropout = 0.25
+feedback_dropout = 0.15
+replay_fraction = 0.30
+transition_weight = 3.0
+ramp_jitter = 0.30
+confidence_error = 0.15

@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Face Chat</title>
+<style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #101821; color: #eaf1fa; font: 16px system-ui, sans-serif }
+    main { max-width: 1280px; margin: auto; padding: 28px 22px }
+    header { margin-bottom: 22px }
+    h1 { margin: 0 0 6px; font-size: 28px }
+    h2 { font-size: 16px; margin: 0 }
+    p { margin: 0 }
+    .muted { color: #a6b9cb; font-size: 14px }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px }
+    section { border: 1px solid #314357; border-radius: 12px; background: #172330; overflow: hidden }
+    .panel { padding: 16px }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+    .between { justify-content: space-between }
+    canvas { display: block; width: 100%; height: 390px; margin: 12px 0; border-radius: 8px; background: #1f2935 }
+    .face-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+    .face-pair[hidden], canvas[hidden], #compare-label[hidden] { display: none }
+    .face-pair canvas { height: 255px; margin: 4px 0 12px }
+    button, textarea { font: inherit; border: 1px solid #496178; color: inherit; border-radius: 7px; background: #1f3142 }
+    button { padding: 7px 11px; cursor: pointer }
+    button:disabled { opacity: .45; cursor: default }
+    button[aria-pressed=true] { border-color: #7bd7ce; color: #a4efe9 }
+    button.primary { background: #8bddd4; border-color: #8bddd4; color: #0d292d; font-weight: 650 }
+    textarea { display: block; width: 100%; resize: vertical; min-height: 76px; padding: 10px; margin: 0 0 10px }
+    #system-prompt { min-width: 0; margin: 16px 0 0; padding: 0; border: 0 }
+    #system-prompt legend { margin-bottom: 8px; padding: 0; font-weight: 650 }
+    label { display: block; margin-bottom: 4px }
+    :focus-visible { outline: 2px solid #8bddd4; outline-offset: 2px }
+    #messages { height: 345px; overflow-y: auto; padding: 4px 16px 12px }
+    .message { padding: 9px 11px; border-left: 2px solid #82cfc6; margin: 10px 0; background: #1c2b3b }
+    .message.user { border-color: #799bc6 }
+    .message p { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; line-height: 1.45 }
+    #warning { margin-top: 12px; color: #ffe0a2; font-size: 14px }
+    #error { color: #ffb5af; margin-top: 8px; font-size: 14px }
+    #stats { min-height: 18px; margin-top: 8px }
+    .prompt-details { border-top: 1px solid #314357 }
+    .prompt-details summary { cursor: pointer }
+    .prompt-details p { margin-top: 8px }
+    #qwen-prompt { max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+        background: #101821; padding: 10px; border-radius: 8px; margin: 8px 0 0 }
+    #qwen-prompt:empty::before { content: 'Send a prompt to see the full input.'; color: #a6b9cb }
+    @media(max-width: 820px) { .layout { grid-template-columns: 1fr } canvas { height: 300px } }
+</style>
+</head>
+<body>
+<main>
+    <header>
+        <h1>Live Face Chat</h1>
+        <p class="muted">Fill in the character's profile, then describe what happens around them.</p>
+        <p id="warning" role="status"></p>
+    </header>
+    <div class="layout">
+        <section class="panel" aria-label="Live face">
+            <div class="row between"><h2>Face</h2><span id="clock" class="muted"></span></div>
+            <canvas id="face" aria-label="Animated face mesh"></canvas>
+            <div class="face-pair" id="face-pair" hidden>
+                <div>Shown<canvas id="shown-face" aria-label="Shown face mesh"></canvas></div>
+                <div>Felt<canvas id="felt-face" aria-label="Felt face mesh"></canvas></div>
+            </div>
+            <div class="row" id="views">
+                <button type="button" data-yaw="0" aria-pressed="true">Front</button>
+                <button type="button" data-yaw="0.785398" aria-pressed="false">Three-quarter</button>
+                <button type="button" data-yaw="1.570796" aria-pressed="false">Side</button>
+            </div>
+            <label id="compare-label" hidden><input type="checkbox" id="compare"> Compare felt and shown</label>
+            <p id="ramp" class="muted"></p>
+            <p id="stats" class="muted"></p>
+            <fieldset id="system-prompt">
+                <legend>System prompt</legend>
+                <label for="character">Character</label>
+                <textarea id="character" rows="2" maxlength="16000" autocomplete="off"></textarea>
+                <label for="experience">Experience</label>
+                <textarea id="experience" rows="2" maxlength="16000" autocomplete="off"></textarea>
+                <label for="hobbies">Hobbies</label>
+                <textarea id="hobbies" rows="2" maxlength="16000" autocomplete="off"></textarea>
+                <p class="muted">All fields are optional. New session keeps them.</p>
+            </fieldset>
+        </section>
+        <section aria-label="Conversation">
+            <div class="panel row between">
+                <h2>Conversation</h2>
+                <button id="reset" type="button" disabled>New session</button>
+            </div>
+            <div id="messages" aria-label="Messages"></div>
+            <form id="composer" class="panel">
+                <label for="prompt">User prompt <span class="muted">· External environment</span></label>
+                <textarea id="prompt" maxlength="16000" autocomplete="off"></textarea>
+                <div class="row">
+                    <button id="send" class="primary" disabled>Send</button>
+                    <button id="stop" type="button" disabled>Stop</button>
+                    <span id="status" class="muted" role="status">Connecting…</span>
+                </div>
+                <p id="error" role="alert"></p>
+            </form>
+            <details class="panel prompt-details">
+                <summary>Full Qwen prompt</summary>
+                <p class="muted">Text for the latest turn, including Qwen's chat markers. Face vectors follow this text at layer 1. In reflex–regulation mode, they summarize the latest felt and shown states, their recent motion, and timing.</p>
+                <pre id="qwen-prompt" tabindex="0" aria-label="Qwen prompt text"></pre>
+            </details>
+        </section>
+    </div>
+</main>
+<script type="module">
+    import {meshView} from './mesh.js';
+
+    const $ = id => document.getElementById(id);
+    const storageKey = 'face-chat-session';
+    const profileFields = Array.from($('system-prompt').querySelectorAll('textarea'));
+    let session, revision = 0, active, stream, mesh, neutral, scene;
+    let shownMesh, feltMesh, drawnFelt;
+    let yaw = 0, pendingFrame, drawn, scheduled = false, inFlight = false;
+    let frameTimes = [];
+
+    function buttons() {
+        $('send').disabled = !session || !revision || !!active || inFlight;
+        $('stop').disabled = !session || !active || inFlight;
+        $('reset').disabled = !session || !revision || inFlight;
+    }
+    function fail(error) { $('error').textContent = error.message; }
+    function vertices(encoded) {
+        const bytes = Uint8Array.fromBase64
+            ? Uint8Array.fromBase64(encoded)
+            : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+        return new Float32Array(bytes.buffer);
+    }
+    function paint() {
+        scheduled = false;
+        if (pendingFrame) {
+            const frame = pendingFrame;
+            pendingFrame = null;
+            drawn = vertices(frame.vertices);
+            if (frame.felt && $('compare').checked) drawnFelt = vertices(frame.felt);
+            if (frame.ramp) $('ramp').textContent = frame.ramp.map(
+                (value, i) => ['Upper', 'Mid', 'Gaze', 'Lower'][i] + ' ' + Math.round(value * 100) + '%'
+            ).join(' · ');
+            const now = performance.now();
+            frameTimes.push(now);
+            while (frameTimes[0] < now - 1000) frameTimes.shift();
+            $('clock').textContent =
+                (frame.tick / scene.hz).toFixed(2) + ' s simulated · ' + frameTimes.length + ' frames/s';
+            $('clock').title = 'Simulation scheduling delay: ' + frame.lag_ms.toFixed(1) + ' ms';
+        }
+        if ($('compare').checked) {
+            shownMesh.draw(drawn, yaw);
+            feltMesh.draw(drawnFelt, yaw);
+        } else mesh.draw(drawn, yaw);
+    }
+    function schedulePaint() {
+        if (!scheduled) {
+            scheduled = true;
+            requestAnimationFrame(paint);
+        }
+    }
+    function addMessage(role, text) {
+        const box = document.createElement('div');
+        box.className = 'message ' + (role === 'You' ? 'user' : 'assistant');
+        const label = document.createElement('strong');
+        label.textContent = role;
+        const content = document.createElement('p');
+        content.textContent = text;
+        box.append(label, content);
+        $('messages').append(box);
+        return {box, content};
+    }
+    function scroll() { $('messages').scrollTop = $('messages').scrollHeight; }
+    function receive(event) {
+        const data = JSON.parse(event.data);
+        if (data.kind === 'session') {
+            session = data.session;
+            sessionStorage.setItem(storageKey, session);
+        } else if (data.kind === 'reset') {
+            revision = data.revision;
+            active = pendingFrame = null;
+            drawn = drawnFelt = neutral;
+            frameTimes = [];
+            $('messages').replaceChildren();
+            $('prompt').value = '';
+            for (const id of ['stats', 'clock', 'error', 'qwen-prompt', 'ramp']) $(id).textContent = '';
+            const untrained = data.metadata.untrained_components;
+            const reflex = data.metadata.architecture === 'reflex-regulation-v2';
+            $('compare-label').hidden = !reflex;
+            $('warning').textContent = reflex
+                ? 'Qwen3.5-2B · 8-bit · Untrained: ' + (untrained.join(', ') || 'none')
+                : untrained.includes('summary_language_alignment')
+                ? 'Experimental replies · this checkpoint has no trained face-to-language alignment.'
+                : 'Experimental replies · live face conditioning starts at layer 1. Alignment was trained for layer 7.';
+            $('status').textContent = 'Ready';
+            schedulePaint();
+        } else if (data.kind === 'stopped') {
+            revision = data.revision;
+            pendingFrame = null;
+            if (active?.id === data.turn) {
+                active.user.box.remove();
+                active.report.box.remove();
+                $('qwen-prompt').textContent = active.previousPrompt;
+                active = null;
+            }
+            $('status').textContent = data.error ? 'Turn failed' : 'Stopped';
+            if (data.error) fail(Error(data.error));
+        } else if (data.revision === revision) {
+            if (data.kind === 'frame') {
+                if (data.keyframe && active) $('status').textContent = 'Reacting…';
+                pendingFrame = data;
+                schedulePaint();
+            } else if (data.kind === 'turn') {
+                active = {
+                    id: data.turn, user: addMessage('You', data.text),
+                    report: addMessage('Face', ''), reused: data.reused,
+                    previousPrompt: $('qwen-prompt').textContent,
+                };
+                $('qwen-prompt').textContent = data.prompt;
+                $('status').textContent = 'Preparing context…';
+                $('stats').textContent = '';
+                scroll();
+            } else if (active?.id === data.turn && data.kind === 'phase') {
+                $('status').textContent = ({
+                    listen: 'Preparing context…', reflex: 'Reacting…', think: 'Thinking…',
+                    regulate: 'Regulating…', speak: 'Streaming…', afterglow: 'Relaxing…',
+                })[data.phase];
+            } else if (active?.id === data.turn && data.kind === 'token') {
+                $('status').textContent = 'Streaming…';
+                active.report.content.textContent = data.text;
+                scroll();
+            } else if (active?.id === data.turn && data.kind === 'done') {
+                active.report.content.textContent = data.text || 'No text returned.';
+                const firstToken = data.first_token_ms == null
+                    ? 'no reply tokens' : 'first token ' + Math.round(data.first_token_ms) + ' ms';
+                $('stats').textContent = 'First frame ' + Math.round(data.first_frame_ms) +
+                    ' ms · ' + firstToken + ' · reused ' + active.reused + ' tokens';
+                $('status').textContent = 'Ready';
+                active = null;
+                scroll();
+            } else if (data.kind === 'error') {
+                fail(Error(data.error));
+            }
+        }
+        buttons();
+    }
+    async function command(path, values = {}) {
+        inFlight = true;
+        buttons();
+        $('error').textContent = '';
+        try {
+            const response = await fetch(path, {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({session, revision, ...values}),
+            });
+            const data = await response.json();
+            if (!response.ok) throw Error(data.error);
+            return true;
+        } catch (error) {
+            fail(error);
+            return false;
+        } finally {
+            inFlight = false;
+            buttons();
+        }
+    }
+
+    $('composer').onsubmit = async event => {
+        event.preventDefault();
+        if ($('send').disabled) return;
+        const text = $('prompt').value;
+        const system_prompt = profileFields
+            .filter(field => field.value.trim())
+            .map(field => field.labels[0].textContent + '\n' + field.value)
+            .join('\n\n');
+        if (text.trim() && await command('/turn', {text, system_prompt}) && $('prompt').value === text) {
+            $('prompt').value = '';
+        }
+    };
+    $('prompt').onkeydown = event => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            $('composer').requestSubmit();
+        }
+    };
+    $('stop').onclick = () => command('/stop');
+    $('reset').onclick = () => command('/reset');
+    $('compare').onchange = () => {
+        const compare = $('compare').checked;
+        if (compare && !feltMesh) {
+            shownMesh = meshView($('shown-face'));
+            feltMesh = meshView($('felt-face'));
+            shownMesh.scene(scene.faces, neutral);
+            feltMesh.scene(scene.faces, neutral);
+        }
+        $('face-pair').hidden = !compare;
+        $('face').hidden = compare;
+        schedulePaint();
+    };
+    for (const button of $('views').querySelectorAll('button')) {
+        button.onclick = () => {
+            yaw = Number(button.dataset.yaw);
+            for (const view of $('views').querySelectorAll('button')) {
+                view.setAttribute('aria-pressed', String(view === button));
+            }
+            schedulePaint();
+        };
+    }
+    async function connect() {
+        mesh = meshView($('face'));
+        const response = await fetch('/scene');
+        if (!response.ok) throw Error('Could not load the face geometry.');
+        scene = await response.json();
+        drawn = drawnFelt = neutral = new Float32Array(scene.neutral.flat());
+        mesh.scene(scene.faces, neutral);
+        new ResizeObserver(schedulePaint).observe($('face'));
+        const previous = sessionStorage.getItem(storageKey) || '';
+        stream = new EventSource('/events?replace=' + encodeURIComponent(previous));
+        stream.onmessage = receive;
+        stream.onerror = () => {
+            stream.close();
+            session = null;
+            $('status').textContent = 'Disconnected';
+            fail(Error('Reload to start a new session. Close any other chat tab first.'));
+            buttons();
+        };
+    }
+    connect().catch(fail);
+</script>
+</body>
+</html>
